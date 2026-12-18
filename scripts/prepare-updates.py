@@ -64,7 +64,7 @@ def package(notes_path, key_file):
         ET.SubElement(item, sparkle("version")).text = build
         ET.SubElement(item, sparkle("shortVersionString")).text = version
         ET.SubElement(item, sparkle("minimumSystemVersion")).text = meta["LSMinimumSystemVersion"]
-        ET.SubElement(item, "description", {sparkle("descriptionFormat"): "plain-text"}).text = notes
+        ET.SubElement(item, "description", {sparkle("format"): "plain-text"}).text = notes
         ET.SubElement(item, "enclosure", {
             "url": f"{RELEASES}/v{version}/{archive.name}",
             "length": str(zip_path.stat().st_size),
