@@ -142,7 +142,7 @@ enum TrackTranscriber {
         }
         let entry = HistoryEntry(id: manifest.id, date: manifest.startedAt,
                                  text: turns.map(\.text).joined(separator: "\n"),
-                                 raw: nil, model: model.fileName, speakerTurns: turns, partyName: manifest.partyName)
+                                 raw: nil, model: model.fileName, speakerTurns: turns, partyName: manifest.partyName, campaignID: manifest.campaignID)
         return Outcome(entry: entry, failedTracks: failed)
     }
 

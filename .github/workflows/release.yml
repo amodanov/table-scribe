@@ -67,11 +67,15 @@ jobs:
           version="${RELEASE_TAG#v}"
           bundle_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' dist/TableScribe.app/Contents/Info.plist)"
           test "$version" = "$bundle_version"
-          awk -v heading="## $version" '
-            $0 == heading { section = 1; next }
-            section && /^## / { exit }
-            section { print }
-          ' CHANGELOG.md > dist/release-notes.md
+          if [[ -f "docs/releases/$version.md" ]]; then
+            cp "docs/releases/$version.md" dist/release-notes.md
+          else
+            awk -v heading="## $version" '
+              $0 == heading { section = 1; next }
+              section && /^## / { exit }
+              section { print }
+            ' CHANGELOG.md > dist/release-notes.md
+          fi
           grep -q '[^[:space:]]' dist/release-notes.md
           ./scripts/make-dmg.sh
       - name: Sign Sparkle update when a release key is configured

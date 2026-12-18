@@ -153,6 +153,9 @@ enum MarkdownArchive {
             try files.createDirectory(at: campaign, withIntermediateDirectories: false)
         } catch let error as CocoaError where error.code == .fileWriteFileExists {}
         return try withDirectoryLock(campaign) {
+            if let owner = entry.campaignID {
+                try CampaignChronicle.bind(campaign.standardizedFileURL.resolvingSymlinksInPath(), owner: owner)
+            }
             let sessions = try files.contentsOfDirectory(at: campaign, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])
             var highest = 0
             let marker = sessionMarker(entry.id)
@@ -321,6 +324,9 @@ enum MarkdownArchive {
         \(entry.date.formatted(date: .long, time: .shortened))
 
         """
+        if let campaignID = entry.campaignID {
+            markdown = markdown.replacingOccurrences(of: "recorded_at: \(date)", with: "recorded_at: \(date)\ncampaign_id: \(campaignID.uuidString)")
+        }
         markdown += "\n"
         if content.options.includeSummary, let summary = content.summary, !summary.isEmpty {
             markdown += "\n" + renderSummary(summary)

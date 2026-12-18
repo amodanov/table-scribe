@@ -24,6 +24,7 @@ enum TrackRecording {
         var partyName: String? = nil
         var source: String? = nil
         var interruptionReason: String? = nil
+        var campaignID: UUID? = nil
 
         static func load(from directory: URL) throws -> Manifest {
             let decoder = JSONDecoder()

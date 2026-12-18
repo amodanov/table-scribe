@@ -1,9 +1,13 @@
 import AppKit
 import SwiftUI
 
-struct DiscordSessionView: View {
+struct DiscordSessionView<SidePanel: View>: View {
     @ObservedObject var recording: DiscordRecording
     let retry: () -> Void
+    let chroniclerOpen: Bool
+    let replacesParticipants: Bool
+    let openChronicler: () -> Void
+    @ViewBuilder let sidePanel: () -> SidePanel
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var search = ""
@@ -59,11 +63,20 @@ struct DiscordSessionView: View {
                     HStack(spacing: 0) {
                         transcript(now: now)
                         Divider()
-                        participants(now: now)
-                            .frame(width: 332)
+                        ZStack {
+                            if replacesParticipants {
+                                sidePanel()
+                            } else {
+                                participants(now: now)
+                            }
+                        }
+                        .frame(width: 332)
                     }
                 } else {
                     statusPanel
+                        .overlay(alignment: .trailing) {
+                            if replacesParticipants { sidePanel().frame(width: 332) }
+                        }
                 }
             }
         }
@@ -95,6 +108,7 @@ struct DiscordSessionView: View {
                 Text(recording.companyName)
                     .font(.custom("Cochin-Italic", size: 30))
                     .lineLimit(1)
+                    .minimumScaleFactor(0.68)
                     .help(recording.companyName)
                 if !recording.channelName.isEmpty {
                     Label(recording.channelName, systemImage: "headphones")
@@ -114,6 +128,7 @@ struct DiscordSessionView: View {
                     Text(recording.paused ? "На паузе" : "Идёт запись")
                         .font(.caption).foregroundStyle(.secondary)
                 }
+                chroniclerButton
                 Button(action: recording.togglePause) {
                     Label(recording.paused ? "Продолжить" : "Пауза", systemImage: recording.paused ? "play.fill" : "pause.fill")
                         .frame(minWidth: 92)
@@ -131,6 +146,20 @@ struct DiscordSessionView: View {
         .padding(.horizontal, 22)
         .padding(.top, 36)
         .padding(.bottom, 20)
+    }
+
+    private var chroniclerButton: some View {
+        Button(action: openChronicler) {
+            Label("Летописец", systemImage: "book")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(chroniclerOpen ? activeColor : Color.primary)
+                .padding(.horizontal, 12)
+                .frame(height: 29)
+                .background(activeColor.opacity(chroniclerOpen ? 0.13 : 0.06), in: Capsule())
+                .overlay { Capsule().strokeBorder(activeColor.opacity(chroniclerOpen ? 0.85 : 0.20)) }
+        }
+        .buttonStyle(.plain)
+        .help("Летописец")
     }
 
     private func transcript(now: TimeInterval) -> some View {

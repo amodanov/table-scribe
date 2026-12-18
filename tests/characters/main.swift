@@ -430,3 +430,5 @@ precondition(savedPartyNote.url.resolvingSymlinksInPath().path == renamedPartyNo
 try testDiscordRecognition(in: root)
 try testDiscordSetup()
 try await testStartupChecks()
+
+try await testChronicle(in: root)

@@ -20,6 +20,9 @@ final class DebugPromptsView: NSView {
         Prompt(title: "Проверка провайдера",
                detail: "Промпт саммари для тестовой фразы. Следом проверяется «Разметка реплик».",
                text: MarkdownArchiveAnalysis.partySummaryPrompt),
+        Prompt(title: "Летописец",
+               detail: "Поиск по хронике выбранной кампании. Вопрос и записи передаются отдельно.",
+               text: CampaignChronicle.prompt),
         Prompt(title: "Словарь",
                detail: "Термины из настроек распознавания в формате, который TableScribe передаёт Whisper.",
                text: "")

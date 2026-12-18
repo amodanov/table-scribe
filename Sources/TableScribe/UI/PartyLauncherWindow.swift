@@ -9,12 +9,13 @@ final class PartyLauncherWindow: NSWindowController, NSWindowDelegate {
 
     init(discordConnection: DiscordBotConnection, aiConnection: AIProviderConnection, openSettings: @escaping () -> Void,
          openDiscordSettings: @escaping () -> Void, openAISettings: @escaping () -> Void,
+         openArchiveSettings: @escaping () -> Void = {},
          languageChanged: @escaping (String) -> Void) {
         let state = PartyLauncherState(connection: discordConnection, aiConnection: aiConnection,
                                        languageChanged: languageChanged)
         self.state = state
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 840, height: 565),
+            contentRect: NSRect(x: 0, y: 0, width: 840, height: 660),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered, defer: false
         )
@@ -39,8 +40,10 @@ final class PartyLauncherWindow: NSWindowController, NSWindowDelegate {
         window.appearance = NSAppearance(named: .darkAqua)
         window.contentView = NSHostingView(rootView: PartyLauncherView(
             state: state, discord: state.discord, connection: discordConnection,
-            openSettings: openSettings, openDiscordSettings: openDiscordSettings, openAISettings: openAISettings))
-        window.contentMinSize = NSSize(width: 440, height: 524)
+            chronicle: state.chronicle, aiConnection: aiConnection,
+            openSettings: openSettings, openDiscordSettings: openDiscordSettings, openAISettings: openAISettings,
+            openArchiveSettings: openArchiveSettings))
+        window.contentMinSize = NSSize(width: 440, height: 660)
         window.center()
     }
 
@@ -111,6 +114,8 @@ private final class PartyLauncherState: ObservableObject {
     @Published private(set) var visibleNotice: ConnectionNotice?
     @Published private(set) var reservedNoticeHeight: CGFloat = 0
     let discord = DiscordRecording()
+    let chronicle = ChroniclerState()
+    private var addedPanelWidth: CGFloat = 0
     weak var window: NSWindow?
 
     @Published private(set) var saved = CampaignCatalog.load()
@@ -189,6 +194,43 @@ private final class PartyLauncherState: ObservableObject {
 
     var selected: Campaign? { saved.selected }
 
+    var chronicleCampaign: Campaign? {
+        if discord.showsSession {
+            guard let id = discord.companyID else { return nil }
+            return Campaign(id: id, name: discord.companyName)
+        }
+        return selected
+    }
+
+    func refreshChronicle(force: Bool = false) {
+        chronicle.refresh(campaign: chronicleCampaign, catalog: saved, force: force)
+    }
+
+    func showChronicle(_ tab: ChroniclerState.Tab) {
+        let opening = chronicle.tab == nil
+        refreshChronicle(force: opening)
+        chronicle.tab = tab
+        guard opening, let window, let screen = window.screen ?? NSScreen.main else { return }
+        let area = screen.visibleFrame
+        let baseWidth = window.frame.width
+        guard baseWidth >= 840, area.width >= baseWidth + 356 else { return }
+        var frame = window.frame
+        frame.size.width += 356
+        frame.origin.x = min(max(area.minX, frame.minX), area.maxX - frame.width)
+        addedPanelWidth = 356
+        window.setFrame(frame, display: true)
+    }
+
+    func closeChronicle() {
+        chronicle.tab = nil
+        guard let window, addedPanelWidth > 0 else { return }
+        var frame = window.frame
+        frame.size.width = max(discord.showsSession ? 700 : 440, frame.width - addedPanelWidth)
+        addedPanelWidth = 0
+        window.setFrame(frame, display: true)
+    }
+
+
     var canCreate: Bool { !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     func recordDiscord() {
@@ -212,13 +254,14 @@ private final class PartyLauncherState: ObservableObject {
         window?.appearance = session ? nil : NSAppearance(named: .darkAqua)
         window?.titleVisibility = session ? .visible : .hidden
         window?.title = session ? "TableScribe" : "TableScribe — Компания"
-        window?.contentMinSize = NSSize(width: session ? 700 : 440, height: 524)
+        window?.contentMinSize = NSSize(width: session ? 700 : 440, height: 660)
         if session, let window, window.frame.width < 700 {
-            window.setContentSize(NSSize(width: 700, height: window.contentView?.bounds.height ?? 565))
+            window.setContentSize(NSSize(width: 700, height: window.contentView?.bounds.height ?? 660))
         }
     }
 
     func refreshRecognition() {
+        refreshChronicle(force: true)
         let settings = SettingsStore.load()
         language = settings.language.isEmpty ? "auto" : settings.language
         technology = settings.recognitionTechnology
@@ -248,6 +291,7 @@ private final class PartyLauncherState: ObservableObject {
         let catalog = CampaignCatalog.load()
         if selected?.id != catalog.selected?.id { chosenChannelID = nil }
         saved = catalog
+        refreshChronicle()
     }
 
     func select(_ campaign: Campaign) {
@@ -278,6 +322,7 @@ private final class PartyLauncherState: ObservableObject {
             catalog.select(campaign)
             try catalog.save()
             saved = catalog
+            refreshChronicle()
             creating = false
             feedback = nil
         } catch { feedback = error.localizedDescription }
@@ -298,10 +343,13 @@ private struct PartyLauncherView: View {
     @ObservedObject var state: PartyLauncherState
     @ObservedObject var discord: DiscordRecording
     @ObservedObject var connection: DiscordBotConnection
+    @ObservedObject var chronicle: ChroniclerState
+    @ObservedObject var aiConnection: AIProviderConnection
     @ObservedObject private var updates = UpdateCoordinator.shared
     let openSettings: () -> Void
     let openDiscordSettings: () -> Void
     let openAISettings: () -> Void
+    let openArchiveSettings: () -> Void
     @Environment(\.appearsActive) private var appearsActive
     @FocusState private var nameFocused: Bool
     @State private var settingsHovered = false
@@ -312,23 +360,73 @@ private struct PartyLauncherView: View {
     private let muted = Color(red: 0.76, green: 0.77, blue: 0.74)
 
     var body: some View {
+        GeometryReader { geometry in
+            let wide = chronicle.tab != nil && geometry.size.width >= 1196
+            HStack(spacing: 0) {
+                mainContent(wide: wide)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .overlay(alignment: .topTrailing) {
+                        if chronicle.tab != nil && !wide && !discord.showsSession {
+                            ZStack(alignment: .topTrailing) {
+                                Color.black.opacity(0.23)
+                                    .onTapGesture { state.closeChronicle() }
+                                panel
+                                    .frame(width: min(356, geometry.size.width - 28), height: max(300, geometry.size.height - 70))
+                                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                                    .shadow(color: .black.opacity(0.45), radius: 16)
+                                    .padding(.top, 48).padding(.trailing, 14)
+                            }
+                        }
+                    }
+                if wide {
+                    panel.frame(width: 356)
+                }
+            }
+        }
+        .ignoresSafeArea(edges: .top)
+        .onAppear { state.refreshChronicle() }
+        .onChange(of: discord.showsSession) { _, visible in
+            state.applySessionAppearance(visible)
+            state.refreshChronicle(force: true)
+        }
+        .onChange(of: aiConnection.status) { _, status in
+            if status != .available { chronicle.cancelQuestion() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: HistoryStore.archiveDidFinish)) { _ in
+            state.refreshChronicle(force: true)
+        }
+        .onExitCommand {
+            if openMenu == nil, chronicle.tab != nil { state.closeChronicle() }
+        }
+    }
+
+    private func mainContent(wide: Bool) -> some View {
         Group {
             if discord.showsSession {
-                DiscordSessionView(recording: discord, retry: state.recordDiscord)
+                DiscordSessionView(recording: discord, retry: state.recordDiscord,
+                    chroniclerOpen: chronicle.tab != nil, replacesParticipants: chronicle.tab != nil && !wide,
+                    openChronicler: { state.showChronicle(.chronicler) }) {
+                    if chronicle.tab != nil && !wide { panel }
+                }
             } else {
                 launcher
             }
         }
-        .onChange(of: discord.showsSession) { _, visible in
-            state.applySessionAppearance(visible)
-        }
+    }
+
+    private var panel: some View {
+        ChroniclerPanel(model: chronicle, connection: aiConnection,
+            campaignName: state.chronicleCampaign?.name, openAISettings: openAISettings,
+            openArchiveSettings: openArchiveSettings, refresh: { state.refreshChronicle(force: true) },
+            close: state.closeChronicle)
     }
 
     private var launcher: some View {
         VStack(spacing: 0) {
             form
-                .frame(width: 370)
-                .padding(.top, state.creating ? 22 : 47)
+                .frame(maxWidth: 470)
+                .padding(.horizontal, 16)
+                .padding(.top, state.creating ? 22 : (chronicle.latest != nil && chronicle.phase == .loaded ? 64 : 10))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             recognitionProfile
                 .padding(.horizontal, 16)
@@ -338,7 +436,21 @@ private struct PartyLauncherView: View {
         .background { PartyTavernScene(clock: state.sceneClock).accessibilityHidden(true) }
         .overlay(alignment: .topTrailing) {
             let highlighted = appearsActive && settingsHovered
-            Button(action: openSettings) {
+            HStack(spacing: 10) {
+                if !state.creating {
+                    Button { state.showChronicle(.chronicler) } label: {
+                        Label("Летописец", systemImage: "book")
+                            .font(.system(size: 12, weight: .medium))
+                            .padding(.horizontal, 12)
+                            .frame(height: 28)
+                            .background(chronicle.tab != nil ? Color(hex: 0x364535) : .black.opacity(0.52),
+                                        in: RoundedRectangle(cornerRadius: 8))
+                            .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(ink.opacity(chronicle.tab != nil ? 0.65 : 0.32)) }
+                    }
+                    .buttonStyle(.plain)
+                    .help("Летописец")
+                }
+                Button(action: openSettings) {
                 Label("Настройки", systemImage: "gearshape")
                     .font(.system(size: 12, weight: .medium))
                     .labelStyle(.iconOnly)
@@ -353,7 +465,8 @@ private struct PartyLauncherView: View {
             }
             .buttonStyle(.plain)
             .help("Настройки")
-            .onHover { settingsHovered = $0 }
+                .onHover { settingsHovered = $0 }
+            }
             .padding(.top, 10)
             .padding(.trailing, 15)
         }
@@ -413,7 +526,7 @@ private struct PartyLauncherView: View {
                 .accessibilityAddTraits(.isHeader)
                 .padding(.bottom, state.creating ? 12 : 22)
             if state.creating {
-                companyNameInput
+                companyNameInput.frame(width: 370)
                     .onAppear { nameFocused = true }
                 Button("Создать", action: state.create)
                     .buttonStyle(PartyStartButtonStyle())
@@ -432,7 +545,7 @@ private struct PartyLauncherView: View {
                     } else {
                         Text("Выберите компанию").foregroundStyle(muted)
                     }
-                }
+                }.frame(width: 370)
                 discordControls.padding(.top, 12)
             }
 
@@ -504,11 +617,13 @@ private struct PartyLauncherView: View {
             selector(.channel, label: "Голосовой канал Discord", value: state.channel?.title,
                      placeholder: "Канал не выбран", available: state.channels.count > 0) {
                 channelLabel
-            }
+            }.frame(width: 370)
+            recapBanner
+                .padding(.top, 12)
             Button("Начать сессию", action: state.recordDiscord)
                 .buttonStyle(PartyStartButtonStyle())
                 .disabled(state.selected == nil || state.channel == nil || discord.isCapturing)
-                .keyboardShortcut(openMenu == nil ? .defaultAction : nil)
+                .keyboardShortcut(openMenu == nil && chronicle.tab == nil ? .defaultAction : nil)
                 .padding(.top, 14)
             Color.clear.frame(height: 17)
                 .overlay(alignment: .top) {
@@ -520,6 +635,60 @@ private struct PartyLauncherView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
         }
+    }
+
+    @ViewBuilder private var recapBanner: some View {
+        if let latest = chronicle.latest, chronicle.phase == .loaded {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    Image(systemName: "book").font(.system(size: 23)).foregroundStyle(Color(hex: 0xe3ce9f))
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("В прошлой серии").font(.system(size: 16, weight: .semibold))
+                        Text("Сессия \(latest.number) · \(chronicleDate(latest.date))")
+                            .font(.system(size: 12)).foregroundStyle(muted).lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                    if chronicle.collapsed { chronicleLink }
+                    Button {
+                        withAnimation(partyHoverAnimation) { chronicle.collapsed.toggle() }
+                    } label: {
+                        Image(systemName: chronicle.collapsed ? "chevron.down" : "chevron.up")
+                            .font(.system(size: 12, weight: .medium)).frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                    .help(chronicle.collapsed ? "Развернуть" : "Свернуть")
+                }
+                if !chronicle.collapsed {
+                    Text(latest.summary.isEmpty ? "Для этой сессии нет саммари. В хронике доступен полный файл." : chronicleReadable(latest.summary))
+                        .font(.system(size: 14))
+                        .lineSpacing(3)
+                        .lineLimit(3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    chronicleLink
+                }
+            }
+            .padding(.horizontal, 19)
+            .padding(.vertical, 15)
+            .background {
+                PartyPlateShape()
+                    .fill(Color(hex: 0xc3ac80))
+                    .overlay { PartyPlateShape().fill(Color(hex: 0x212119)).padding(1) }
+            }
+            .frame(maxWidth: 470)
+        }
+    }
+
+    private var chronicleLink: some View {
+        Button { state.showChronicle(.chronicle) } label: {
+            HStack(spacing: 5) {
+                Text("Открыть хронику")
+                Image(systemName: "chevron.right").font(.system(size: 10))
+            }
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(Color(hex: 0xadd5bc))
+        }
+        .buttonStyle(.plain)
+        .help("Открыть хронику выбранной кампании")
     }
 
     private func selector<Content: View>(_ field: Field, label: String, value: String?,

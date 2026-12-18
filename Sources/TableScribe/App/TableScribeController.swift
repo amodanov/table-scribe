@@ -30,6 +30,10 @@ final class TableScribeController: NSObject, NSApplicationDelegate, NSMenuDelega
         openSettings: { [weak self] in self?.showSettings() },
         openDiscordSettings: { [weak self] in self?.showDiscordSettings() },
         openAISettings: { [weak self] in self?.showAISettings() },
+        openArchiveSettings: { [weak self] in
+            self?.settings.selectTab("general")
+            self?.showSettings()
+        },
         languageChanged: { [weak self] language in self?.settings.applySavedLanguage(language) }
     )
 

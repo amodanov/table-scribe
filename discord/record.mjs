@@ -17,7 +17,7 @@ const tracks = new Map();
 const subscriptions = new Map();
 const warnings = new Set();
 let token;
-let partyName;
+let partyName, campaignID;
 let startedAt;
 let connection;
 let failure;
@@ -145,7 +145,7 @@ try {
   const first = await input.next();
   if (!first.done) {
     const config = JSON.parse(first.value);
-    ({ token, partyName } = config);
+    ({ token, partyName, campaignID } = config);
     const minimumDbfs = Number.isFinite(config.minimumDbfs) ? Math.min(-20, Math.max(-70, config.minimumDbfs)) : -55;
     process.once('SIGTERM', () => stop.abort());
     process.once('SIGINT', () => stop.abort());
@@ -276,7 +276,7 @@ if (startedAt) {
     const date = value => value.toISOString().replace(/\.\d{3}Z$/, 'Z');
     const manifest = {
       id: basename(directory), startedAt: date(startedAt), endedAt: date(new Date()),
-      source: 'discord', partyName, interrupted: Boolean(failure), tracks: completed, pauses: [],
+      source: 'discord', partyName, campaignID, interrupted: Boolean(failure), tracks: completed, pauses: [],
       interruptionReason: failure,
     };
     try {

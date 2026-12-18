@@ -79,6 +79,68 @@ enum AIClient {
         }
     }
 
+    /// Stateless text generation for the chronicle. Cancellation propagates to the
+    /// HTTP request, and only the explicitly supplied campaign payload is sent.
+    static func generateChronicle(provider: AIProvider, text: String) async throws -> String {
+        try Task.checkCancellation()
+        let system = CampaignChronicle.prompt
+        switch provider.kind {
+        case .chatgpt:
+            return try await ChatGPTProvider.shared.generate(accountID: provider.providerID,
+                model: provider.model, system: system, text: text)
+        case .opencode:
+            return try await OpenCodeProvider.generate(provider: provider, system: system, text: text)
+        case .openai, .anthropic:
+            var base = try AIProviderURL.validateBase(provider.baseURL)
+            while base.hasSuffix("/") { base.removeLast() }
+            let anthropic = provider.kind == .anthropic
+            let payload: [String: Any]
+            if anthropic {
+                if !base.hasSuffix("/messages") {
+                    base += base.hasSuffix("/v1") ? "/messages" : "/v1/messages"
+                }
+                payload = ["model": provider.model, "system": system, "temperature": 0,
+                           "max_tokens": 4096, "messages": [["role": "user", "content": text]]]
+            } else {
+                if !base.hasSuffix("/chat/completions") { base += "/chat/completions" }
+                payload = ["model": provider.model, "temperature": 0,
+                           "messages": [["role": "system", "content": system], ["role": "user", "content": text]]]
+            }
+            guard let url = URL(string: base) else { throw AIError.invalidBaseURL("Некорректный адрес AI.") }
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            if anthropic { request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version") }
+            if let key = requestKey(nil, provider: provider) {
+                request.setValue(anthropic ? key : "Bearer " + key, forHTTPHeaderField: anthropic ? "x-api-key" : "Authorization")
+            }
+            request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+            let (data, response) = try await session.data(for: request)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if status == 413 || (!(200...299).contains(status) && isContextErrorResponse(String(decoding: data, as: UTF8.self))) {
+                throw AIError.contextLimit
+            }
+            guard (200...299).contains(status),
+                  let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw AIError.badResponse("HTTP \(status)")
+            }
+            let answer: String?
+            if anthropic {
+                guard json["stop_reason"] as? String != "max_tokens" else { throw AIError.contextLimit }
+                answer = (json["content"] as? [[String: Any]])?.filter { $0["type"] as? String == "text" }
+                    .compactMap { $0["text"] as? String }.joined()
+            } else {
+                let choice = (json["choices"] as? [[String: Any]])?.first
+                guard choice?["finish_reason"] as? String != "length" else { throw AIError.contextLimit }
+                answer = (choice?["message"] as? [String: Any])?["content"] as? String
+            }
+            guard let answer, !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw AIError.emptyAnswer
+            }
+            return answer
+        }
+    }
+
     private static func openAIRequest(provider: AIProvider,
                                       system: String,
                                       text: String,

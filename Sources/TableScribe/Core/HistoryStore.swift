@@ -9,6 +9,7 @@ struct HistoryEntry: Codable, Identifiable, Equatable {
     let model: String?
     var speakerTurns: [SpeakerTurn]? = nil
     var partyName: String? = nil
+    var campaignID: UUID? = nil
 
     var displayText: String {
         guard let speakerTurns, !speakerTurns.isEmpty else { return text }
@@ -60,13 +61,13 @@ final class HistoryStore {
     }
 
     func add(text: String, raw: String?, model: String?, id: UUID = UUID(), date: Date = Date(),
-             speakerTurns: [SpeakerTurn]? = nil, partyName: String? = nil) {
+             speakerTurns: [SpeakerTurn]? = nil, partyName: String? = nil, campaignID: UUID? = nil) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !entries.contains(where: { $0.id == id }) else { return }
 
         let settings = SettingsStore.load()
         let entry = HistoryEntry(id: id, date: date, text: trimmed,
-                                 raw: raw, model: model, speakerTurns: speakerTurns, partyName: partyName)
+                                 raw: raw, model: model, speakerTurns: speakerTurns, partyName: partyName, campaignID: campaignID)
         if settings.historyEnabled {
             entries.insert(entry, at: 0)
             save()

@@ -32,7 +32,7 @@ final class DiscordRecording: ObservableObject {
     private(set) var companyName = ""
     private(set) var channelName = ""
     private(set) var language = ""
-    private var companyID: UUID?
+    private(set) var companyID: UUID?
     private var pendingChannelID: String?
     private var settings: Settings?
     private var live: LiveRecognition?
@@ -137,7 +137,7 @@ final class DiscordRecording: ObservableObject {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         let directory = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        let configuration = Configuration(token: token, channelID: channelID, partyName: company.name,
+        let configuration = Configuration(token: token, channelID: channelID, partyName: company.name, campaignID: company.id,
                                           minimumDbfs: DiscordSpeechLevel.minimumDbfs)
         let request = try JSONEncoder().encode(configuration) + Data([10])
         let process = Process()
@@ -376,6 +376,7 @@ final class DiscordRecording: ObservableObject {
         let token: String
         let channelID: String
         let partyName: String
+        let campaignID: UUID
         let minimumDbfs: Double
     }
 

@@ -49,7 +49,7 @@ final class RecordingResults {
                 let entry = HistoryEntry(id: manifest.id, date: manifest.startedAt,
                                          text: output.turns.map(\.text).joined(separator: "\n"),
                                          raw: nil, model: output.model,
-                                         speakerTurns: output.turns, partyName: manifest.partyName)
+                                         speakerTurns: output.turns, partyName: manifest.partyName, campaignID: manifest.campaignID)
                 try TrackTranscriber.write(entry, in: directory)
                 publish(entry, message: "Расшифровка готова.")
             } catch {
@@ -61,7 +61,7 @@ final class RecordingResults {
     private func publish(_ entry: HistoryEntry, message: String) {
         HistoryStore.shared.load()
         HistoryStore.shared.add(text: entry.text, raw: entry.raw, model: entry.model,
-                                id: entry.id, date: entry.date, speakerTurns: entry.speakerTurns, partyName: entry.partyName)
+                                id: entry.id, date: entry.date, speakerTurns: entry.speakerTurns, partyName: entry.partyName, campaignID: entry.campaignID)
         state = .ready(message)
     }
 
