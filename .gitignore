@@ -1,0 +1,8 @@
+/.build/
+/dist/
+/.idea/
+
+.DS_Store
+generated_images
+/local-audio-samples/
+/.codex/mockups

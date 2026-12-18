@@ -1,0 +1,128 @@
+name: Build and release TableScribe
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Существующий тег v<версия>, совпадающий с версией приложения'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tablescribe-${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      RELEASE_TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+      TABLESCRIBE_SPARKLE_PUBLIC_KEY: ${{ vars.TABLESCRIBE_SPARKLE_PUBLIC_KEY }}
+    steps:
+      - name: Validate release tag
+        if: env.RELEASE_TAG != ''
+        run: '[[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]'
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ env.RELEASE_TAG || github.ref }}
+          persist-credentials: false
+      - name: Select Xcode
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          candidates = [p for p in Path('/Applications').glob('Xcode_*.app') if 'beta' not in p.name.lower()]
+          if not candidates:
+              raise SystemExit('No stable Xcode installation found')
+          xcode = max(candidates, key=lambda p: tuple(map(int, re.findall(r'\d+', p.name))))
+          with open(os.environ['GITHUB_ENV'], 'a') as f:
+              print(f'DEVELOPER_DIR={xcode}/Contents/Developer', file=f)
+          PY
+      - name: Build and test
+        run: |
+          test "$(uname -m)" = arm64
+          swift --version
+          if [[ -n "$RELEASE_TAG" && -z "$TABLESCRIBE_SPARKLE_PUBLIC_KEY" ]]; then
+            echo 'Set the TABLESCRIBE_SPARKLE_PUBLIC_KEY repository variable.' >&2
+            exit 1
+          fi
+          for script in assets/runtime/*.sh scripts/*.sh; do bash -n "$script"; done
+          ./scripts/test-session.sh
+          ./scripts/build-app.sh
+          codesign --verify --deep --strict dist/TableScribe.app
+      - name: Validate version and package release
+        if: env.RELEASE_TAG != ''
+        run: |
+          version="${RELEASE_TAG#v}"
+          bundle_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' dist/TableScribe.app/Contents/Info.plist)"
+          test "$version" = "$bundle_version"
+          awk -v heading="## $version" '
+            $0 == heading { section = 1; next }
+            section && /^## / { exit }
+            section { print }
+          ' CHANGELOG.md > dist/release-notes.md
+          grep -q '[^[:space:]]' dist/release-notes.md
+          ./scripts/make-dmg.sh
+      - name: Sign Sparkle update when a release key is configured
+        if: env.RELEASE_TAG != ''
+        env:
+          TABLESCRIBE_SPARKLE_PRIVATE_KEY: ${{ secrets.TABLESCRIBE_SPARKLE_PRIVATE_KEY }}
+        run: |
+          if [[ -n "$TABLESCRIBE_SPARKLE_PRIVATE_KEY" ]]; then
+            python3 scripts/prepare-updates.py --notes dist/release-notes.md
+          else
+            echo '::notice::Sign the Sparkle update locally and attach it to the draft before publishing.'
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: env.RELEASE_TAG != ''
+        with:
+          name: release-build
+          path: |
+            dist/*.dmg
+            dist/*.dmg.sha256
+            dist/release-notes.md
+            dist/updates/*-update.zip
+            dist/updates/appcast-arm64.xml
+          if-no-files-found: error
+
+  draft-release:
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: release-build
+          path: dist
+      - name: Create or refresh draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: dist
+        run: |
+          if is_draft="$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            test "$is_draft" = true || { echo 'This release is already published'; exit 1; }
+            gh release edit "$RELEASE_TAG" --notes-file release-notes.md
+          else
+            gh release create "$RELEASE_TAG" --verify-tag --draft \
+              --title "TableScribe ${RELEASE_TAG#v}" --notes-file release-notes.md
+          fi
+          gh release upload "$RELEASE_TAG" ./*.dmg ./*.dmg.sha256 --clobber
+          if [[ -f ./updates/appcast-arm64.xml ]]; then
+            gh release upload "$RELEASE_TAG" ./updates/*-update.zip ./updates/appcast-arm64.xml --clobber
+          fi
