@@ -16,7 +16,9 @@ enum EntryPoint {
 final class TableScribeController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemValidation {
     private let discordConnection = DiscordBotConnection()
     private let aiConnection = AIProviderConnection()
-    private lazy var settings = SettingsWindow(discordConnection: discordConnection, aiConnection: aiConnection)
+    private lazy var chronicleConnection = ChronicleConnection(session: aiConnection)
+    private lazy var settings = SettingsWindow(discordConnection: discordConnection, aiConnection: aiConnection,
+                                               chronicleConnection: chronicleConnection)
     private var item: NSStatusItem!
     private let statusMenu = NSMenu()
     private var launcherClickMonitor: Any?
@@ -26,10 +28,15 @@ final class TableScribeController: NSObject, NSApplicationDelegate, NSMenuDelega
     private let updates = UpdateCoordinator.shared
     private lazy var updatePanel = UpdatePanelWindow(updates: updates)
     private lazy var partyLauncher = PartyLauncherWindow(
-        discordConnection: discordConnection, aiConnection: aiConnection,
+        discordConnection: discordConnection, aiConnection: aiConnection, chronicleConnection: chronicleConnection,
         openSettings: { [weak self] in self?.showSettings() },
         openDiscordSettings: { [weak self] in self?.showDiscordSettings() },
         openAISettings: { [weak self] in self?.showAISettings() },
+        openChronicleSettings: { [weak self] in
+            let hasProfiles = SettingsStore.loadSaved()?.providers.isEmpty == false
+            self?.settings.selectTab(hasProfiles ? "party-analysis" : "providers")
+            self?.showSettings()
+        },
         openArchiveSettings: { [weak self] in
             self?.settings.selectTab("general")
             self?.showSettings()
@@ -167,7 +174,10 @@ final class TableScribeController: NSObject, NSApplicationDelegate, NSMenuDelega
         Task { [weak self] in
             guard let self else { return }
             // До первого сохранения Settings() содержит демонстрационный профиль OpenCode.
-            let profile = SettingsStore.loadSaved()?.archiveProvider
+            let saved = SettingsStore.loadSaved()
+            let profile = saved?.archiveProvider
+            aiConnection.check(profile)
+            chronicleConnection.configure(saved?.chronicleProvider)
             let target = await StartupSettingsTarget.check(discord: discordConnection, ai: aiConnection,
                                                            profile: profile, waitForNotice: partyLauncher.waitForConnectionNotice)
             switch target {

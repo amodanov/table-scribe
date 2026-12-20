@@ -7,7 +7,8 @@ final class DebugWindow: NSWindowController, NSWindowDelegate {
             ("sample", "Запись нового сэмпла", "record.circle", .systemBlue),
             ("parties", "Записи сессий", "list.bullet.rectangle", .systemBlue)
         ]),
-        ("AI", [("prompts", "Промпты", "text.alignleft", .systemPurple)])
+        ("AI", [("prompts", "Промпты", "text.alignleft", .systemPurple),
+                ("chronicle", "Летописец", "text.magnifyingglass", .systemPurple)])
     ])
     private let title = SettingsText.pageTitle("")
     private let subtitle = SettingsText.pageSubtitle("")
@@ -86,6 +87,7 @@ final class DebugWindow: NSWindowController, NSWindowDelegate {
         pages["sample"] = sample
         pages["parties"] = parties
         pages["prompts"] = prompts
+        pages["chronicle"] = DebugChronicleView(diagnostics: .shared)
         select(tab)
     }
 
@@ -102,6 +104,9 @@ final class DebugWindow: NSWindowController, NSWindowDelegate {
         case "sample":
             title.stringValue = "Запись нового сэмпла"
             subtitle.stringValue = "Запишите до 60 секунд голоса для проверки индикации микрофона."
+        case "chronicle":
+            title.stringValue = "Летописец"
+            subtitle.stringValue = "Последний поиск по хронике. Вопрос, реплики и ответ здесь не сохраняются."
         case "prompts":
             title.stringValue = "Промпты"
             subtitle.stringValue = "Инструкции, которые TableScribe передаёт моделям. Только для чтения."

@@ -266,6 +266,10 @@ actor ChatGPTProvider {
         throw ChatGPTError.expired
     }
 
+    func chronicleToken(accountID: String) async throws -> String {
+        try await accessToken(accountID, forceRefresh: false)
+    }
+
     private func accessToken(_ id: String, forceRefresh: Bool) async throws -> String {
         guard let registration = registrations()[id], let tokens = registration.tokens else {
             throw ChatGPTError.unavailable

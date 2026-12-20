@@ -12,28 +12,24 @@ final class ChroniclerState: ObservableObject {
     enum ArchivePhase: Equatable {
         case loading, loaded, unavailable(String)
     }
-    struct Exchange: Identifiable {
-        let id = UUID()
-        let question: String
-        var answer: CampaignChronicle.Answer?
-        var error: String?
-    }
-
     @Published private(set) var scope: CampaignChronicle.Scope?
     @Published private(set) var sessions: [CampaignChronicle.Session] = []
     @Published private(set) var phase: ArchivePhase = .loading
     @Published var draft = ""
     @Published var search = ""
     @Published var collapsed = false
-    @Published var tab: Tab?
-    @Published var source: CampaignChronicle.Source?
-    @Published private(set) var messages: [Exchange] = []
-    @Published private(set) var asking = false
+    @Published var tab: Tab? {
+        didSet { if tab != .chronicler { dismissSource() } }
+    }
+    @Published private(set) var sourceBrowser = ChronicleSourceBrowser()
+    @Published private var conversation = ChronicleConversation()
+    var messages: [ChronicleConversation.Exchange] { conversation.messages }
+    var asking: Bool { conversation.active != nil }
+    var scrollOnCompletion: Bool { conversation.scrollOnCompletion }
     @Published var fileError: String?
     @Published private(set) var revision = UUID()
     private var archiveTask: Task<Void, Never>?
     private var questionTask: Task<Void, Never>?
-    private var requestID = UUID()
 
     var latest: CampaignChronicle.Session? { sessions.first }
 
@@ -74,88 +70,82 @@ final class ChroniclerState: ObservableObject {
     private func reset() {
         archiveTask?.cancel()
         cancelQuestion()
-        messages = []
+        conversation = ChronicleConversation()
         draft = ""
         search = ""
-        source = nil
+        sourceBrowser = ChronicleSourceBrowser()
         collapsed = false
         sessions = []
         fileError = nil
         revision = UUID()
     }
 
+    func toggleSources(_ exchangeID: UUID) { sourceBrowser.toggle(exchangeID) }
+
+    func openSource(_ link: ChronicleSourceBrowser.Link) {
+        guard tab == .chronicler,
+              let answer = messages.first(where: { $0.id == link.exchangeID })?.answer else { return }
+        sourceBrowser.open(link, sources: answer.sources)
+    }
+
+    func moveSource(_ step: Int) { sourceBrowser.move(step) }
+
+    @discardableResult
+    func dismissSource() -> Bool {
+        guard sourceBrowser.selection != nil else { return false }
+        return sourceBrowser.dismiss()
+    }
+
     func cancelQuestion() {
-        requestID = UUID()
+        if let id = conversation.active?.id {
+            ChronicleDiagnostics.shared.finish(id, result: .failure(CancellationError()))
+        }
         questionTask?.cancel()
         questionTask = nil
-        if asking, let last = messages.last, last.answer == nil, last.error == nil {
-            if draft.isEmpty { draft = last.question }
-            messages.removeLast()
-        }
-        asking = false
+        if let question = conversation.cancel(), draft.isEmpty { draft = question }
     }
 
-    func send(connection: AIProviderConnection) {
-        guard !asking, let scope, phase == .loaded, !sessions.isEmpty,
+    func send(connection: ChronicleConnection, retry: UUID? = nil) {
+        guard !asking, sourceBrowser.selection == nil, let scope, phase == .loaded, !sessions.isEmpty,
               let provider = connection.provider, provider.isConfiguredForArchive,
               connection.status == .available,
-              SettingsStore.loadSaved()?.archiveProvider == provider else { return }
-        let question = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !question.isEmpty, question.count <= 4000 else { return }
+              SettingsStore.loadSaved()?.chronicleProvider == provider,
+              let attempt = conversation.begin(draft: draft, retry: retry) else { return }
         let revision = connection.revision
-        draft = ""
-        source = nil
-        let exchange = Exchange(question: question)
-        messages.append(exchange)
-        asking = true
-        let id = UUID()
-        requestID = id
+        if retry == nil { draft = "" }
+        let id = attempt.id
+        ChronicleDiagnostics.shared.begin(id, kind: provider.kind)
         questionTask = Task { [weak self] in
             do {
-                // Reload just before each question so edits in Obsidian are visible.
                 let read = Task.detached(priority: .utility) { try CampaignChronicle.load(scope) }
                 let loaded = try await withTaskCancellationHandler(operation: { try await read.value }, onCancel: { read.cancel() })
-                guard let self, !Task.isCancelled, self.requestID == id, self.scope == scope else { return }
+                guard let self, !Task.isCancelled, self.conversation.active?.id == id else { return }
                 self.sessions = loaded
-                let answer = try await CampaignChronicle.answer(question: question, scope: scope, sessions: loaded) { payload in
+                ChronicleDiagnostics.shared.update(id, sessions: loaded.count)
+                let check: @MainActor () throws -> Void = {
                     try Task.checkCancellation()
-                    // Revalidate on every batch and discard a delayed response
-                    // after switching a campaign, archive, or AI profile.
-                    guard self.requestID == id, self.scope == scope,
+                    guard self.conversation.active?.id == id, self.scope == scope,
                           connection.revision == revision, connection.status == .available,
-                          SettingsStore.loadSaved()?.archiveProvider == provider,
+                          SettingsStore.loadSaved()?.chronicleProvider == provider,
                           self.scopeStillCurrent(scope) else { throw CancellationError() }
-                    return try await AIClient.generateChronicle(provider: provider, text: payload)
                 }
-                guard !Task.isCancelled, self.requestID == id, self.scope == scope else { return }
-                guard connection.revision == revision, connection.status == .available,
-                      SettingsStore.loadSaved()?.archiveProvider == provider,
-                      self.scopeStillCurrent(scope) else {
-                    self.cancelQuestion()
-                    return
-                }
-                if let index = self.messages.firstIndex(where: { $0.id == exchange.id }) {
-                    self.messages[index].answer = answer
-                }
-                self.asking = false
+                try check()
+                let answer = try await ChronicleAgent.answer(question: attempt.exchange.question, scope: scope,
+                                                              sessions: loaded, provider: provider,
+                                                              progress: { ChronicleDiagnostics.shared.update(id, metrics: $0) },
+                                                              check: check)
+                try check()
+                ChronicleDiagnostics.shared.finish(id, result: .success(answer))
+                self.conversation.finish(id, result: .success(answer))
             } catch {
-                guard let self, !Task.isCancelled, self.requestID == id else { return }
-                if error is CancellationError {
-                    self.cancelQuestion()
-                    return
+                guard let self, self.conversation.active?.id == id else { return }
+                if error is CancellationError || Task.isCancelled { self.cancelQuestion() }
+                else {
+                    ChronicleDiagnostics.shared.finish(id, result: .failure(error))
+                    self.conversation.finish(id, result: .failure(error))
                 }
-                if let index = self.messages.firstIndex(where: { $0.id == exchange.id }) {
-                    self.messages[index].error = "Не удалось получить подтверждённый ответ. Попробуйте ещё раз."
-                }
-                self.asking = false
             }
         }
-    }
-
-    func retry(_ question: String, connection: AIProviderConnection) {
-        guard !asking else { return }
-        draft = question
-        send(connection: connection)
     }
 
     private func scopeStillCurrent(_ scope: CampaignChronicle.Scope) -> Bool {
@@ -181,14 +171,17 @@ final class ChroniclerState: ObservableObject {
 
 struct ChroniclerPanel: View {
     @ObservedObject var model: ChroniclerState
-    @ObservedObject var connection: AIProviderConnection
+    @ObservedObject var connection: ChronicleConnection
     let campaignName: String?
     let openAISettings: () -> Void
     let openArchiveSettings: () -> Void
     let refresh: () -> Void
     let close: () -> Void
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var inputFocused: Bool
+    @FocusState private var sourceFocus: ChronicleSourceBrowser.Link?
+    private var inspecting: Bool { model.sourceBrowser.selection != nil }
 
     private var accent: Color { colorScheme == .dark ? Color(hex: 0xa2d4b8) : Color(hex: 0x246b50) }
     private var surface: Color { colorScheme == .dark ? Color(hex: 0x282820) : Color(hex: 0xf7f8f6) }
@@ -258,13 +251,42 @@ struct ChroniclerPanel: View {
             .id(model.revision)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .allowsHitTesting(!inspecting)
+        .accessibilityHidden(inspecting)
         .background(surface)
+        .overlay {
+            if let selection = model.sourceBrowser.selection {
+                GeometryReader { geometry in
+                    ZStack(alignment: .bottom) {
+                        Color.black.opacity(colorScheme == .dark ? 0.30 : 0.18)
+                            .onTapGesture { model.dismissSource() }
+                            .accessibilityHidden(true)
+                        ChronicleSourceSheet(selection: selection, availableHeight: geometry.size.height,
+                                             move: model.moveSource, close: { model.dismissSource() })
+                            .transition(.move(edge: .bottom))
+                    }
+                }
+                .clipped()
+                .accessibilityAddTraits(.isModal)
+                .transition(.opacity)
+            }
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.20), value: inspecting)
         .overlay(alignment: .leading) { Rectangle().fill(Color.primary.opacity(0.10)).frame(width: 1) }
         .alert("Не удалось открыть файл", isPresented: Binding(get: { model.fileError != nil }, set: { if !$0 { model.fileError = nil } })) {
             Button("Закрыть", role: .cancel) { model.fileError = nil }
         } message: { Text(model.fileError ?? "") }
         .onChange(of: model.tab) { _, value in
-            if value != .chronicler { inputFocused = false }
+            if value != .chronicler { inputFocused = false; sourceFocus = nil }
+        }
+        .onChange(of: inspecting) { _, open in
+            if open {
+                inputFocused = false
+                sourceFocus = nil
+            } else if model.tab == .chronicler, let link = model.sourceBrowser.returnedLink {
+                // Return keyboard focus to the exact citation that opened the sheet.
+                sourceFocus = link
+            }
         }
     }
 
@@ -369,49 +391,56 @@ struct ChroniclerPanel: View {
     private var chat: some View {
         VStack(spacing: 0) {
             Divider()
-            if let source = model.source {
-                sourceView(source)
-            } else {
-                if model.scope == nil || model.phase != .loaded {
-                    switch model.phase {
-                    case .loading: empty("Загружаем хронику…", icon: nil)
-                    case .unavailable(let reason):
-                        empty("Поиск недоступен", detail: reason, icon: "folder") {
-                            Button("Открыть настройки", action: openArchiveSettings)
-                            Button("Повторить", action: refresh)
+            ZStack {
+                // Preserve the actual ScrollView even if a status changes during inspection.
+                exchanges
+                    .opacity(showExchanges ? 1 : 0)
+                    .allowsHitTesting(showExchanges && !inspecting)
+                    .accessibilityHidden(!showExchanges || inspecting)
+                if !showExchanges {
+                    if model.scope == nil || model.phase != .loaded {
+                        switch model.phase {
+                        case .loading: empty("Загружаем хронику…", icon: nil)
+                        case .unavailable(let reason):
+                            empty("Поиск недоступен", detail: reason, icon: "folder") {
+                                Button("Открыть настройки", action: openArchiveSettings)
+                                Button("Повторить", action: refresh)
+                            }
+                        case .loaded: empty("Выберите кампанию", icon: "book")
                         }
-                    case .loaded: empty("Выберите кампанию", icon: "book")
+                    } else if connection.provider == nil || connection.provider?.isConfiguredForArchive != true {
+                        empty("AI не настроен", detail: "Настройте AI-профиль для вопросов. Сохранённая хроника доступна без AI.", icon: "powerplug") {
+                            Button("Настроить AI", action: openAISettings)
+                            Button("Читать хронику") { model.tab = .chronicle }.buttonStyle(.link)
+                        }
+                    } else if connection.status == .checking {
+                        empty("Проверяем…", detail: "Проверяем подключение к профилю поиска.", icon: nil)
+                    } else if connection.status != .available {
+                        empty("Нет доступа к AI", detail: "Проверьте подключение или выберите другой AI-профиль.", icon: "exclamationmark.triangle") {
+                            Button("Проверить снова") { connection.retry() }
+                            Button("Настройки AI", action: openAISettings).buttonStyle(.link)
+                        }
+                    } else if model.sessions.isEmpty {
+                        empty("Хроника пока пуста", detail: "Здесь можно будет задать вопрос после сохранения первой сессии.", icon: "book")
+                    } else if model.messages.isEmpty {
+                        empty("Спросите по хронике", detail: "Летописец ищет ответы в сохранённых записях этой кампании.", icon: "book")
                     }
-                } else if connection.provider == nil || connection.provider?.isConfiguredForArchive != true {
-                    empty("AI не настроен", detail: "Настройте AI-профиль для вопросов. Сохранённая хроника доступна без AI.", icon: "powerplug") {
-                        Button("Настроить AI", action: openAISettings)
-                        Button("Читать хронику") { model.tab = .chronicle }.buttonStyle(.link)
-                    }
-                } else if connection.status == .checking {
-                    empty("Проверяем…", detail: "Проверяем подключение к AI-профилю сессии.", icon: nil)
-                } else if connection.status != .available {
-                    empty("Нет доступа к AI", detail: "Проверьте подключение или выберите другой AI-профиль.", icon: "exclamationmark.triangle") {
-                        Button("Проверить снова") { connection.retry() }
-                        Button("Настройки AI", action: openAISettings).buttonStyle(.link)
-                    }
-                } else if model.sessions.isEmpty {
-                    empty("Хроника пока пуста", detail: "Здесь можно будет задать вопрос после сохранения первой сессии.", icon: "book")
-                } else if model.messages.isEmpty {
-                    empty("Спросите по хронике", detail: "Летописец ищет ответы в сохранённых записях этой кампании.", icon: "book")
-                } else {
-                    exchanges
                 }
-                composer
             }
+            composer
         }
+    }
+
+    private var showExchanges: Bool {
+        !model.messages.isEmpty && (inspecting || canAsk)
     }
 
     private var exchanges: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 14) {
+                LazyVStack(alignment: .leading, spacing: 16) {
                     ForEach(model.messages) { message in
-                        VStack(alignment: .leading, spacing: 14) {
+                        VStack(alignment: .leading, spacing: 12) {
                             Text(message.question)
                                 .font(.system(size: 14))
                                 .textSelection(.enabled)
@@ -420,10 +449,10 @@ struct ChroniclerPanel: View {
                                 .frame(maxWidth: .infinity, alignment: .trailing)
                                 .padding(.leading, 24)
                             if let answer = message.answer {
-                                answerView(answer)
+                                answerView(answer, exchangeID: message.id)
                             } else if let error = message.error {
                                 Text(error).font(.system(size: 13)).foregroundStyle(.secondary)
-                                Button("Повторить запрос") { model.retry(message.question, connection: connection) }
+                                Button("Повторить запрос") { model.send(connection: connection, retry: message.id) }
                                     .disabled(!canAsk || model.asking)
                             } else {
                                 HStack(spacing: 8) {
@@ -438,34 +467,36 @@ struct ChroniclerPanel: View {
                 }
                 .padding(15)
             }
-            .onChange(of: model.messages.count) { proxy.scrollTo("end", anchor: .bottom) }
-            .onChange(of: model.asking) { if !model.asking { proxy.scrollTo("end", anchor: .bottom) } }
+            .scrollDisabled(inspecting)
+            .onChange(of: model.messages.count) {
+                if !inspecting { proxy.scrollTo("end", anchor: .bottom) }
+            }
+            .onChange(of: model.asking) {
+                if !inspecting && !model.asking && model.scrollOnCompletion { proxy.scrollTo("end", anchor: .bottom) }
+            }
         }
     }
 
-    private func answerView(_ answer: CampaignChronicle.Answer) -> some View {
+    private func answerView(_ answer: CampaignChronicle.Answer, exchangeID: UUID) -> some View {
         let sources = answer.sources
-        return VStack(alignment: .leading, spacing: 10) {
-            VStack(alignment: .leading, spacing: 8) {
+        let expanded = model.sourceBrowser.expanded.contains(exchangeID)
+        let numbers = Dictionary(uniqueKeysWithValues: sources.enumerated().map { ($0.element.id, $0.offset + 1) })
+        return VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 6) {
                 if answer.isEmpty {
                     Text(CampaignChronicle.missingAnswer)
                 } else {
-                    ForEach(Array(answer.facts.enumerated()), id: \.offset) { _, fact in
+                    ForEach(Array(answer.facts.enumerated()), id: \.offset) { index, fact in
                         VStack(alignment: .leading, spacing: 4) {
                             Text(fact.text).textSelection(.enabled)
-                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 28, maximum: 42), spacing: 4)], alignment: .leading, spacing: 4) {
-                                ForEach(fact.sources) { source in
-                                    Button {
-                                        model.source = source
-                                    } label: {
-                                        Text("\((sources.firstIndex(of: source) ?? 0) + 1)")
-                                            .font(.system(size: 10, weight: .semibold))
-                                            .padding(.horizontal, 5).padding(.vertical, 2)
-                                            .background(accent.opacity(0.15), in: RoundedRectangle(cornerRadius: 4))
+                            if !fact.sources.isEmpty {
+                                ChronicleCitationLayout(spacing: 3) {
+                                    ForEach(fact.sources) { source in
+                                        if let number = numbers[source.id] {
+                                            let link = ChronicleSourceBrowser.Link(exchangeID: exchangeID, sourceID: source.id, location: .fact(index))
+                                            citationButton(number, link: link)
+                                        }
                                     }
-                                    .buttonStyle(.plain)
-                                    .foregroundStyle(accent)
-                                    .help("Открыть источник")
                                 }
                             }
                         }
@@ -474,52 +505,97 @@ struct ChroniclerPanel: View {
             }
             .font(.system(size: 14))
             .lineSpacing(2)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12)
-            .background(paper, in: RoundedRectangle(cornerRadius: 13))
-            .overlay { RoundedRectangle(cornerRadius: 13).strokeBorder(Color.primary.opacity(0.10)) }
             if !sources.isEmpty {
-                Text("Источники").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
-                ForEach(Array(sources.enumerated()), id: \.element.id) { index, source in
-                    Button { model.source = source } label: {
-                        HStack(spacing: 9) {
-                            Text("\(index + 1)").font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(accent).frame(width: 22, height: 24)
-                                .background(accent.opacity(0.15), in: RoundedRectangle(cornerRadius: 5))
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("Сессия \(source.session) · \(chronicleDate(source.date))")
-                                    .font(.system(size: 12, weight: .semibold))
-                                Text(source.speaker ?? "Фрагмент записи")
-                                    .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
-                            }
-                            Spacer(minLength: 0)
-                            Image(systemName: "chevron.right").font(.system(size: 10)).foregroundStyle(.secondary)
-                        }
-                        .padding(9)
-                        .background(paper, in: RoundedRectangle(cornerRadius: 10))
-                        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(Color.primary.opacity(0.10)) }
+                Rectangle().fill(Color.primary.opacity(0.10)).frame(height: 1)
+                Button {
+                    model.toggleSources(exchangeID)
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "books.vertical").font(.system(size: 13)).foregroundStyle(.secondary)
+                        Text("Источники").font(.system(size: 13, weight: .medium))
+                        Text("\(sources.count)").font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary).padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                        Spacer()
+                        Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.plain)
+                    .padding(.horizontal, 12)
+                    .frame(height: 36)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Источники, \(sources.count)")
+                .accessibilityValue(expanded ? "Раскрыты" : "Свёрнуты")
+                if expanded {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(ChronicleSourceBrowser.groups(sources)) { group in
+                            Rectangle().fill(Color.primary.opacity(0.10)).frame(height: 1)
+                            Text("Сессия \(group.id.session) · \(chronicleDate(group.id.date))")
+                                .font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+                                .frame(height: 32, alignment: .center)
+                            ForEach(group.sources) { item in
+                                let link = ChronicleSourceBrowser.Link(exchangeID: exchangeID, sourceID: item.id, location: .list)
+                                Button { model.openSource(link) } label: {
+                                    HStack(spacing: 10) {
+                                        citationBadge(item.number, link: link)
+                                        Text(item.source.speaker ?? "Фрагмент записи")
+                                            .font(.system(size: 13)).lineLimit(1)
+                                        Spacer(minLength: 0)
+                                        Image(systemName: "chevron.right").font(.system(size: 10)).foregroundStyle(.secondary)
+                                    }
+                                    .padding(.horizontal, 5)
+                                    .frame(height: 32)
+                                    .background(model.sourceBrowser.returnedLink == link ? accent.opacity(0.10) : .clear,
+                                                in: RoundedRectangle(cornerRadius: 7))
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .focusable(!inspecting)
+                                .focused($sourceFocus, equals: link)
+                                .help("Открыть источник \(item.number)")
+                                if item.id != group.sources.last?.id {
+                                    Rectangle().fill(Color.primary.opacity(0.10)).frame(height: 0.5).padding(.leading, 32)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 8)
                 }
             }
         }
+        .background(paper, in: RoundedRectangle(cornerRadius: 13))
+        .overlay { RoundedRectangle(cornerRadius: 13).strokeBorder(Color.primary.opacity(0.10)) }
     }
 
-    private func sourceView(_ source: CampaignChronicle.Source) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Button { model.source = nil } label: { Label("К ответу", systemImage: "chevron.left") }
-                .buttonStyle(.link)
-                .foregroundStyle(accent)
-            Text("Сессия \(source.session) · \(chronicleDate(source.date))")
-                .font(.headline)
-            if let speaker = source.speaker { Text(speaker).font(.callout).foregroundStyle(.secondary) }
-            ScrollView {
-                Text(source.text)
-                    .font(.system(size: 14)).lineSpacing(4).textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
+    private func citationButton(_ number: Int, link: ChronicleSourceBrowser.Link) -> some View {
+        Button { model.openSource(link) } label: {
+            citationBadge(number, link: link)
         }
-        .padding(16)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .buttonStyle(ChronicleCitationButtonStyle(accent: accent))
+        .focusable(!inspecting)
+        .focused($sourceFocus, equals: link)
+        .help("Открыть источник \(number)")
+        .accessibilityLabel("Источник \(number)")
+    }
+
+    private func citationBadge(_ number: Int, link: ChronicleSourceBrowser.Link) -> some View {
+        let active = model.sourceBrowser.selection?.origin.exchangeID == link.exchangeID &&
+                     model.sourceBrowser.selection?.source.id == link.sourceID
+        let returned = model.sourceBrowser.returnedLink == link
+        return Text("\(number)")
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(active ? paper : accent)
+            .frame(minWidth: 11)
+            .padding(.horizontal, 5)
+            .frame(height: 19)
+            .background(active ? accent : accent.opacity(0.15), in: RoundedRectangle(cornerRadius: 4))
+            .overlay {
+                if returned { RoundedRectangle(cornerRadius: 4).strokeBorder(accent, lineWidth: 1) }
+            }
     }
 
     private var composer: some View {

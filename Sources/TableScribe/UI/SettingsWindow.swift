@@ -53,6 +53,14 @@ final class SettingsWindow: NSWindowController, NSWindowDelegate {
     private var providersGrid: SettingsDataTable!
     private let aiConnection: AIProviderConnection
     private var aiUpdates: AnyCancellable?
+    private let chronicleConnection: ChronicleConnection
+    private var chronicleUpdates: AnyCancellable?
+    private var chronicleSelection: Settings.ChronicleSelection = .session
+    private let chroniclePopup = NSPopUpButton()
+    private let chronicleStatus = SettingsText.rowSubtitle("")
+    private lazy var chronicleCheck = NSButton(title: "Проверить", target: self, action: #selector(checkChronicle))
+    private lazy var previewConnection = ChronicleConnection(session: aiConnection)
+    private var previewUpdates: AnyCancellable?
     private let aiStatus = SettingsText.rowSubtitle("")
     private lazy var retryAIButton = SettingsText.secondaryButton(
         "Проверить снова", target: self, action: #selector(retryAI))
@@ -119,7 +127,8 @@ final class SettingsWindow: NSWindowController, NSWindowDelegate {
 
     private let languages = ["ru", "en", "auto"]
 
-    init(discordConnection: DiscordBotConnection, aiConnection: AIProviderConnection) {
+    init(discordConnection: DiscordBotConnection, aiConnection: AIProviderConnection, chronicleConnection: ChronicleConnection) {
+        self.chronicleConnection = chronicleConnection
         self.aiConnection = aiConnection
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1160, height: 780),
                               styleMask: [.titled, .closable, .resizable],
@@ -136,6 +145,12 @@ final class SettingsWindow: NSWindowController, NSWindowDelegate {
         build()
         aiUpdates = aiConnection.$status.sink { [weak self] status in
             self?.refreshAIStatus(status)
+        }
+        chronicleUpdates = chronicleConnection.$status.sink { [weak self] status in
+            self?.refreshChronicleStatus(saved: status)
+        }
+        previewUpdates = previewConnection.$status.sink { [weak self] status in
+            self?.refreshChronicleStatus(preview: status)
         }
     }
 
@@ -192,6 +207,7 @@ final class SettingsWindow: NSWindowController, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        previewConnection.configure(nil)
         discordSetup.close()
     }
 
@@ -233,7 +249,7 @@ final class SettingsWindow: NSWindowController, NSWindowDelegate {
         case "campaign-analysis":
             return ("Анализ компании", "Хроника компании по саммари сыгранных сессий.")
         case "party-analysis":
-            return ("Анализ сессии", "Модель для саммари сессии и разметки реплик.")
+            return ("Анализ сессии", "Модели для саммари, разметки реплик и поиска по хронике.")
         case "models":
             return ("Распознавание", "Технология, язык, модели распознавания и словарь")
         case "characters":
@@ -606,6 +622,7 @@ final class SettingsWindow: NSWindowController, NSWindowDelegate {
         var settings = loadedSettings
         settings.providers = providers
         settings.archiveProviderSelection.id = archiveProviderID
+        settings.chronicleSelection = chronicleSelection
         settings.markdownOptions.includeSummary = archiveSummary.state == .on
         settings.markdownOptions.classifySpeech = archiveSplit.state == .on
         return settings
@@ -664,6 +681,22 @@ final class SettingsWindow: NSWindowController, NSWindowDelegate {
         } ?? 0
         archiveProviderPopup.selectItem(at: index)
         archiveProviderPopup.isEnabled = !providers.isEmpty
+        chroniclePopup.removeAllItems()
+        chroniclePopup.addItems(withTitles: ["Как для анализа сессии", "Не выбран"])
+        for provider in providers {
+            let name = provider.name.isEmpty ? provider.detail : provider.name
+            let item = NSMenuItem(title: "\(provider.typeTitle) · \(name)", action: nil, keyEquivalent: "")
+            item.representedObject = provider.id
+            item.toolTip = provider.detail
+            chroniclePopup.menu?.addItem(item)
+        }
+        switch chronicleSelection {
+        case .session: chroniclePopup.selectItem(at: 0)
+        case .disabled: chroniclePopup.selectItem(at: 1)
+        case .profile(let id):
+            chroniclePopup.selectItem(at: chroniclePopup.itemArray.firstIndex { ($0.representedObject as? UUID) == id } ?? 1)
+        }
+        refreshChronicleStatus()
         updateArchiveControls()
     }
 
@@ -728,9 +761,15 @@ final class SettingsWindow: NSWindowController, NSWindowDelegate {
                                           apiKey: apiKey,
                                           existingNames: existingNames)
         editor.onChatGPTAccountChanged = { [weak self] id in
-            guard let self, let active = self.aiConnection.provider,
-                  active.kind == .chatgpt, active.providerID == id else { return }
-            self.aiConnection.check(active, force: true)
+            guard let self else { return }
+            if let active = self.aiConnection.provider, active.kind == .chatgpt, active.providerID == id {
+                self.aiConnection.check(active, force: true)
+            }
+            if let search = self.chronicleConnection.provider, search != self.aiConnection.provider,
+               search.kind == .chatgpt, search.providerID == id {
+                self.chronicleConnection.configure(search, force: true)
+            }
+            self.previewConnection.configure(nil)
         }
         editor.onSave = { [weak self] updated, key in
             guard let self else { return }
@@ -802,6 +841,17 @@ final class SettingsWindow: NSWindowController, NSWindowDelegate {
         model.addRow(SettingsRow(title: "AI-профиль сессии", subtitle: "Одна модель для саммари и разметки.",
                                  trailing: [archiveProviderPopup]))
         root.addArrangedFullWidth(SettingsSection(title: "Модель", card: model))
+
+        chroniclePopup.target = self
+        chroniclePopup.action = #selector(chronicleProviderChanged)
+        chroniclePopup.setAccessibilityLabel("Профиль поиска")
+        chroniclePopup.widthAnchor.constraint(equalToConstant: 256).isActive = true
+        chroniclePopup.cell?.lineBreakMode = .byTruncatingTail
+        let search = SettingsCard()
+        search.addRow(SettingsRow(title: "Профиль поиска", subtitle: "Только по Markdown выбранной компании.",
+                                  trailing: [chroniclePopup]))
+        search.addRow(SettingsRow(title: "Подключение", subtitleView: chronicleStatus, trailing: [chronicleCheck]))
+        root.addArrangedFullWidth(SettingsSection(title: "Летописец", card: search))
 
         let tasks = SettingsCard()
         tasks.addRow(archiveOption(archiveSummary, title: "Добавлять саммари сессии",
@@ -875,8 +925,71 @@ final class SettingsWindow: NSWindowController, NSWindowDelegate {
         updateDirtyState()
     }
 
+    @objc private func chronicleProviderChanged() {
+        switch chroniclePopup.indexOfSelectedItem {
+        case 0: chronicleSelection = .session
+        case 1: chronicleSelection = .disabled
+        default:
+            guard let id = chroniclePopup.selectedItem?.representedObject as? UUID else { return }
+            chronicleSelection = .profile(id)
+        }
+        refreshChronicleStatus()
+        refreshProvidersList()
+        updateDirtyState()
+    }
+
+    private func canCheckChronicle(_ profile: AIProvider) -> Bool {
+        loadedSettings.providers.contains(profile) && providerKeys[profile.id] == loadedProviderKeys[profile.id]
+    }
+
+    @objc private func checkChronicle() {
+        guard let profile = providerSettingsDraft.chronicleProvider else { selectTab("providers"); return }
+        guard canCheckChronicle(profile) else { return }
+        if profile == chronicleConnection.provider { chronicleConnection.retry() }
+        else if profile == previewConnection.provider { previewConnection.retry() }
+        else { previewConnection.configure(profile) }
+    }
+
+    private func refreshChronicleStatus(saved: ChronicleConnection.Status? = nil,
+                                        preview: ChronicleConnection.Status? = nil) {
+        chroniclePopup.isEnabled = true
+        chronicleStatus.textColor = .secondaryLabelColor
+        chronicleCheck.isEnabled = true
+        chronicleCheck.title = "Проверить"
+        guard let profile = providerSettingsDraft.chronicleProvider else {
+            chronicleStatus.stringValue = "Настройте AI-профиль для вопросов."
+            chronicleCheck.title = "Настроить AI"
+            return
+        }
+        guard canCheckChronicle(profile) else {
+            chronicleStatus.stringValue = "Сохраните настройки для проверки подключения."
+            chronicleCheck.isEnabled = false
+            return
+        }
+        let status: ChronicleConnection.Status
+        if profile == chronicleConnection.provider { status = saved ?? chronicleConnection.status }
+        else if profile == previewConnection.provider { status = preview ?? previewConnection.status }
+        else { status = .idle }
+        switch status {
+        case .idle: chronicleStatus.stringValue = "Подключение не проверено."
+        case .checking:
+            chroniclePopup.isEnabled = false
+            chronicleCheck.isEnabled = false
+            chronicleStatus.stringValue = "Проверяем…"
+        case .available:
+            chronicleStatus.textColor = .systemGreen
+            let name = profile.kind == .chatgpt ? "Codex" : profile.typeTitle
+            chronicleStatus.stringValue = "\(name) доступен"
+        case .failed(let reason):
+            chronicleStatus.textColor = .systemOrange
+            chronicleStatus.stringValue = reason
+            chronicleCheck.title = "Проверить снова"
+        }
+    }
+
     @objc private func archiveProviderChanged() {
         archiveProviderID = archiveProviderPopup.selectedItem?.representedObject as? UUID
+        refreshChronicleStatus()
         updateArchiveControls()
         refreshProvidersList()
         updateDirtyState()
@@ -1704,6 +1817,7 @@ final class SettingsWindow: NSWindowController, NSWindowDelegate {
 
         providers = settings.providers
         archiveProviderID = settings.archiveProviderSelection.id
+        chronicleSelection = settings.chronicleSelection
         providerKeys = [:]
         for provider in providers {
             providerKeys[provider.id] = provider.kind.usesAPIKey
@@ -1732,6 +1846,7 @@ final class SettingsWindow: NSWindowController, NSWindowDelegate {
         refreshProvidersList()
 
         loadedSettings = settings
+        refreshChronicleStatus()
         refreshArchiveFolder()
         loadedSettings.whisperModelPath = selectedModelPath
         loadedSettings.recognitionTechnology = selectedTechnology
@@ -1754,6 +1869,7 @@ final class SettingsWindow: NSWindowController, NSWindowDelegate {
             providers = [provider]
             providerKeys = [provider.id: ""]
             archiveProviderID = nil
+            chronicleSelection = .session
             refreshProvidersList()
             refreshProviderMenus()
         case "models":
@@ -1772,6 +1888,7 @@ final class SettingsWindow: NSWindowController, NSWindowDelegate {
             campaignOverview.state = .off
         case "party-analysis":
             archiveProviderID = nil
+            chronicleSelection = .session
             loadPartyAnalysisOptions(.init())
             refreshProviderMenus()
             refreshProvidersList()
@@ -1856,11 +1973,14 @@ final class SettingsWindow: NSWindowController, NSWindowDelegate {
             }
             return
         }
+        let searchKeyChanged = settings.chronicleProvider.map { normalizedKeys[$0.id] != loadedProviderKeys[$0.id] } ?? false
         let keyChanged = settings.archiveProvider.map { normalizedKeys[$0.id] != loadedProviderKeys[$0.id] } ?? false
         loadedSettings = settings
+        refreshChronicleStatus()
         refreshArchiveFolder()
         loadedProviderKeys = normalizedKeys
         aiConnection.check(settings.archiveProvider, force: keyChanged)
+        chronicleConnection.configure(settings.chronicleProvider, force: searchKeyChanged)
         loadedLaunchAtLogin = SMAppService.mainApp.status == .enabled
         onSettingsSaved?()
         Log.write("settings saved providers=\(settings.providers.count)")

@@ -100,6 +100,10 @@ struct Settings: Codable, Equatable {
     struct ArchiveProviderSelection: Codable, Equatable {
         var id: UUID?
     }
+    enum ChronicleSelection: Codable, Equatable {
+        case session, disabled, profile(UUID)
+    }
+    var chronicleSelection: ChronicleSelection = .session
     var providers: [AIProvider] = []
     var archiveProviderSelection = ArchiveProviderSelection()
     var whisperModelPath = ""
@@ -125,7 +129,7 @@ struct Settings: Codable, Equatable {
     var markdownOptions = MarkdownArchive.Options()
 
     enum CodingKeys: String, CodingKey {
-        case providers, archiveProviderSelection
+        case providers, archiveProviderSelection, chronicleSelection
         case whisperModelPath, whisperModelDirs, whisperExternalModelPaths, hiddenModelPaths
         case recognitionTechnology, fluidModel, speechVocabulary, useSpeechVocabulary
         case language, microphone, microphoneUID
@@ -147,12 +151,23 @@ struct Settings: Codable, Equatable {
         providers.first { $0.id == archiveProviderSelection.id }
     }
 
+    var chronicleProvider: AIProvider? {
+        switch chronicleSelection {
+        case .session: return archiveProvider
+        case .disabled: return nil
+        case .profile(let id): return providers.first { $0.id == id }
+        }
+    }
+
     func providerUses(_ id: UUID) -> [String] {
-        archiveProviderSelection.id == id && markdownOptions.usesAI ? ["Анализ сессии"] : []
+        var uses: [String] = []
+        if archiveProviderSelection.id == id && markdownOptions.usesAI { uses.append("Анализ сессии") }
+        if chronicleSelection == .profile(id) { uses.append("Летописец") }
+        return uses
     }
 
     func canRemoveProvider(_ id: UUID) -> Bool {
-        archiveProviderSelection.id != id || !markdownOptions.usesAI
+        providerUses(id).isEmpty
     }
 
     mutating func removeUnusedProviders(_ ids: Set<UUID>) -> Set<UUID> {
@@ -208,6 +223,11 @@ struct Settings: Codable, Equatable {
             archiveProviderSelection.id = providers.first { $0.id == previousID && $0.kind != .chatgpt }?.id
         }
         if archiveProvider == nil { archiveProviderSelection.id = nil }
+        if c.contains(.chronicleSelection) {
+            chronicleSelection = (try? c.decode(ChronicleSelection.self, forKey: .chronicleSelection)) ?? .disabled
+            // A missing explicitly chosen provider must never redirect a question to another service.
+            if case .profile = chronicleSelection, chronicleProvider == nil { chronicleSelection = .disabled }
+        }
     }
 
     private mutating func migrateLegacy(_ decoder: Decoder) {

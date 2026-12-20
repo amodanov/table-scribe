@@ -79,15 +79,11 @@ enum AIClient {
         }
     }
 
-    /// Stateless text generation for the chronicle. Cancellation propagates to the
-    /// HTTP request, and only the explicitly supplied campaign payload is sent.
-    static func generateChronicle(provider: AIProvider, text: String) async throws -> String {
+    /// One stateless step of a TableScribe-managed tool loop.
+    static func chronicleStep(provider: AIProvider, system: String, text: String) async throws -> String {
         try Task.checkCancellation()
-        let system = CampaignChronicle.prompt
         switch provider.kind {
-        case .chatgpt:
-            return try await ChatGPTProvider.shared.generate(accountID: provider.providerID,
-                model: provider.model, system: system, text: text)
+        case .chatgpt: throw CampaignChronicle.Failure.agent
         case .opencode:
             return try await OpenCodeProvider.generate(provider: provider, system: system, text: text)
         case .openai, .anthropic:

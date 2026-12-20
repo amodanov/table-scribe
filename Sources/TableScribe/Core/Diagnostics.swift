@@ -29,7 +29,8 @@ enum OpenCodeLocator {
         let installedApp = "/Applications/OpenCode.app/Contents/Resources/opencode-cli"
         let userApp = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Applications/OpenCode.app/Contents/Resources/opencode-cli").path
-        let candidates = [installedApp, userApp, "/opt/homebrew/bin/opencode", "/usr/local/bin/opencode"]
+        let userCLI = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".opencode/bin/opencode").path
+        let candidates = [installedApp, userApp, userCLI, "/opt/homebrew/bin/opencode", "/usr/local/bin/opencode"]
             + [locateExecutable("opencode"), find()].compactMap { $0 }
         var seen = Set<String>()
         return candidates.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }

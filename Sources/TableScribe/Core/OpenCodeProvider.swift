@@ -2,14 +2,14 @@ import Foundation
 
 enum OpenCodeProvider {
     enum Failure: LocalizedError {
-        case missing, start, models, model, credentials, response(Int)
+        case missing, start, models, model, variant, credentials, response(Int)
 
         var errorDescription: String? {
             switch self {
             case .missing: return "Установите OpenCode 2 или OpenCode.app."
             case .start: return "Не удалось запустить локальный OpenCode."
             case .models: return "OpenCode не вернул список моделей."
-            case .model: return "Модель недоступна в OpenCode. Проверьте провайдера и модель."
+            case .model, .variant: return "Модель недоступна в OpenCode. Проверьте провайдера и модель."
             case .credentials: return "Проверьте подключение выбранного провайдера в OpenCode."
             case .response(let status): return "OpenCode вернул HTTP \(status)."
             }
@@ -18,11 +18,26 @@ enum OpenCodeProvider {
 
     static func generate(provider: AIProvider, system: String, text: String, recordUsage: Bool = false) async throws -> String {
         let prompt = system + "\n\n<text>" + text + "</text>"
-        let body = try JSONSerialization.data(withJSONObject: [
-            "prompt": prompt,
-            "model": ["providerID": provider.providerID, "id": provider.model, "variant": "none"],
-        ])
-        let result = try await request("/api/experimental/generate/text", body: body)
+        func generateText(_ model: [String: String]) async throws -> Data {
+            let body = try JSONSerialization.data(withJSONObject: ["prompt": prompt, "model": model])
+            let path = "/api/experimental/generate/text"
+            do { return try await request(path, body: body) }
+            catch Failure.model {
+                // On cold start the model catalog may be ready before the generation service.
+                guard try await models().contains(where: { $0.id == provider.model && $0.providerID == provider.providerID })
+                else { throw Failure.model }
+                try await Task.sleep(nanoseconds: 600_000_000)
+                return try await request(path, body: body)
+            }
+        }
+        let result: Data
+        do {
+            result = try await generateText(["providerID": provider.providerID, "id": provider.model, "variant": "none"])
+        } catch Failure.variant {
+            // Some OpenCode 2 models expose only named reasoning variants.
+            try Task.checkCancellation()
+            result = try await generateText(["providerID": provider.providerID, "id": provider.model])
+        }
         let json = try JSONSerialization.jsonObject(with: result) as? [String: Any]
         let payload = json?["data"] as? [String: Any] ?? json
         guard let answer = payload?["text"] as? String,
@@ -34,6 +49,15 @@ enum OpenCodeProvider {
     }
 
     static func models() async throws -> [ProviderModel] {
+        for attempt in 0...4 {
+            let entries = try await loadModels()
+            if !entries.isEmpty || attempt == 4 { return entries }
+            try await Task.sleep(nanoseconds: 250_000_000)
+        }
+        return []
+    }
+
+    private static func loadModels() async throws -> [ProviderModel] {
         let result = try await request("/api/model")
         let json = try JSONSerialization.jsonObject(with: result)
         let object = json as? [String: Any]
@@ -70,6 +94,8 @@ enum OpenCodeProvider {
         }
         switch statusCode {
         case 200...299: return data
+        case 400 where (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["field"] as? String == "model.variant":
+            throw Failure.variant
         case 404, 422: throw Failure.model
         case 401, 403, 502: throw Failure.credentials
         case let status: throw Failure.response(status)

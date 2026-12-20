@@ -7,9 +7,10 @@ final class PartyLauncherWindow: NSWindowController, NSWindowDelegate {
     private let state: PartyLauncherState
     private var campaignsObserver: NSObjectProtocol?
 
-    init(discordConnection: DiscordBotConnection, aiConnection: AIProviderConnection, openSettings: @escaping () -> Void,
+    init(discordConnection: DiscordBotConnection, aiConnection: AIProviderConnection, chronicleConnection: ChronicleConnection,
+         openSettings: @escaping () -> Void,
          openDiscordSettings: @escaping () -> Void, openAISettings: @escaping () -> Void,
-         openArchiveSettings: @escaping () -> Void = {},
+         openChronicleSettings: @escaping () -> Void, openArchiveSettings: @escaping () -> Void = {},
          languageChanged: @escaping (String) -> Void) {
         let state = PartyLauncherState(connection: discordConnection, aiConnection: aiConnection,
                                        languageChanged: languageChanged)
@@ -40,9 +41,9 @@ final class PartyLauncherWindow: NSWindowController, NSWindowDelegate {
         window.appearance = NSAppearance(named: .darkAqua)
         window.contentView = NSHostingView(rootView: PartyLauncherView(
             state: state, discord: state.discord, connection: discordConnection,
-            chronicle: state.chronicle, aiConnection: aiConnection,
+            chronicle: state.chronicle, chronicleConnection: chronicleConnection,
             openSettings: openSettings, openDiscordSettings: openDiscordSettings, openAISettings: openAISettings,
-            openArchiveSettings: openArchiveSettings))
+            openChronicleSettings: openChronicleSettings, openArchiveSettings: openArchiveSettings))
         window.contentMinSize = NSSize(width: 440, height: 660)
         window.center()
     }
@@ -344,11 +345,12 @@ private struct PartyLauncherView: View {
     @ObservedObject var discord: DiscordRecording
     @ObservedObject var connection: DiscordBotConnection
     @ObservedObject var chronicle: ChroniclerState
-    @ObservedObject var aiConnection: AIProviderConnection
+    @ObservedObject var chronicleConnection: ChronicleConnection
     @ObservedObject private var updates = UpdateCoordinator.shared
     let openSettings: () -> Void
     let openDiscordSettings: () -> Void
     let openAISettings: () -> Void
+    let openChronicleSettings: () -> Void
     let openArchiveSettings: () -> Void
     @Environment(\.appearsActive) private var appearsActive
     @FocusState private var nameFocused: Bool
@@ -389,14 +391,16 @@ private struct PartyLauncherView: View {
             state.applySessionAppearance(visible)
             state.refreshChronicle(force: true)
         }
-        .onChange(of: aiConnection.status) { _, status in
+        .onChange(of: chronicleConnection.status) { _, status in
             if status != .available { chronicle.cancelQuestion() }
         }
         .onReceive(NotificationCenter.default.publisher(for: HistoryStore.archiveDidFinish)) { _ in
             state.refreshChronicle(force: true)
         }
         .onExitCommand {
-            if openMenu == nil, chronicle.tab != nil { state.closeChronicle() }
+            if openMenu == nil, chronicle.tab != nil {
+                if !chronicle.dismissSource() { state.closeChronicle() }
+            }
         }
     }
 
@@ -415,8 +419,8 @@ private struct PartyLauncherView: View {
     }
 
     private var panel: some View {
-        ChroniclerPanel(model: chronicle, connection: aiConnection,
-            campaignName: state.chronicleCampaign?.name, openAISettings: openAISettings,
+        ChroniclerPanel(model: chronicle, connection: chronicleConnection,
+            campaignName: state.chronicleCampaign?.name, openAISettings: openChronicleSettings,
             openArchiveSettings: openArchiveSettings, refresh: { state.refreshChronicle(force: true) },
             close: state.closeChronicle)
     }

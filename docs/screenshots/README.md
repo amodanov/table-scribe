@@ -12,3 +12,31 @@
 | Настройки приложения | [Компании](settings-campaigns.png) · [Распознавание](settings-recognition.png) · [Архив и обновления](settings-archive.png) |
 
 [Как настроить Летописца](../first-game.md#как-включить-летописца)
+
+## Настройки и диагностика Летописца
+
+Снимки сделаны в тестовой сборке с демонстрационными данными. Время и объём выдачи приведены для примера.
+
+| Состояние | Светлая тема | Тёмная тема |
+| --- | --- | --- |
+| Общий профиль | [Светлая](chronicler-settings-light.png) | [Тёмная](chronicler-settings-dark.png) |
+| Отдельный профиль OpenCode | [Светлая](chronicler-opencode-light.png) | [Тёмная](chronicler-opencode-dark.png) |
+| Вопросы отключены | [Светлая](chronicler-settings-empty-light.png) | [Тёмная](chronicler-settings-empty-dark.png) |
+| Проверка подключения | [Светлая](chronicler-settings-loading-light.png) | [Тёмная](chronicler-settings-loading-dark.png) |
+| Ошибка Codex | [Светлая](chronicler-settings-error-light.png) | [Тёмная](chronicler-settings-error-dark.png) |
+| Последний поиск | [Светлая](chronicler-debug-light.png) | [Тёмная](chronicler-debug-dark.png) |
+| До первого вопроса | [Светлая](chronicler-debug-empty-light.png) | [Тёмная](chronicler-debug-empty-dark.png) |
+| Идёт поиск | [Светлая](chronicler-debug-loading-light.png) | [Тёмная](chronicler-debug-loading-dark.png) |
+| Лимит поиска | [Светлая](chronicler-debug-error-light.png) | [Тёмная](chronicler-debug-error-dark.png) |
+
+## Просмотр источников
+
+Снимки интерфейса с демонстрационной перепиской. Нижняя панель не заменяет чат, а открывается поверх него.
+
+| Состояние | Светлая тема | Тёмная тема |
+| --- | --- | --- |
+| Свёрнутые источники | [Светлая](chronicler-sources-collapsed-light.png) | [Тёмная](chronicler-sources-collapsed-dark.png) |
+| Короткий фрагмент | [Светлая](chronicler-sources-short-light.png) | [Тёмная](chronicler-sources-short-dark.png) |
+| Длинный фрагмент | [Светлая](chronicler-sources-long-light.png) | [Тёмная](chronicler-sources-long-dark.png) |
+| Возврат к ответу | [Светлая](chronicler-sources-returned-light.png) | [Тёмная](chronicler-sources-returned-dark.png) |
+| Раскрытый список | [Светлая](chronicler-sources-expanded-light.png) | [Тёмная](chronicler-sources-expanded-dark.png) |
