@@ -7,7 +7,7 @@ actor ChronicleSearch {
     static let maxCalls = 10
     static let maxBytes = 48_000
     static let tools: [Object] = [
-        ["name": "chronicle_search", "description": "Find any of 1–12 literal substrings in dialogue, speakers and summaries, best matches first. Omit session for all sessions. Continue via nextOffset.",
+        ["name": "chronicle_search", "description": "Find any of 1–12 literal substrings in dialogue and speaker names, best matches first. Omit session for all sessions. Continue via nextOffset.",
          "inputSchema": ["type": "object", "additionalProperties": false, "required": ["terms"], "properties": [
             "terms": ["type": "array", "items": ["type": "string"], "maxItems": 12, "minItems": 1] as Object,
             "session": ["type": "integer"], "offset": ["type": "integer"]

@@ -217,6 +217,7 @@ struct ChroniclerPanel: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var inputFocused: Bool
     @FocusState private var sourceFocus: ChronicleSourceBrowser.Link?
+    @State private var restoreSourceFocus = false
     private var inspecting: Bool { model.sourceBrowser.selection != nil }
 
     private var accent: Color { colorScheme == .dark ? Color(hex: 0xa2d4b8) : Color(hex: 0x246b50) }
@@ -319,9 +320,9 @@ struct ChroniclerPanel: View {
             if open {
                 inputFocused = false
                 sourceFocus = nil
-            } else if model.tab == .chronicler, let link = model.sourceBrowser.returnedLink {
-                // Return keyboard focus to the exact citation that opened the sheet.
-                sourceFocus = link
+            } else if restoreSourceFocus {
+                restoreSourceFocus = false
+                if model.tab == .chronicler { sourceFocus = model.sourceBrowser.returnedLink }
             }
         }
     }
@@ -506,7 +507,9 @@ struct ChroniclerPanel: View {
     private var exchanges: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 16) {
+                // Answers vary greatly in height. Measure the entire conversation so
+                // the scroller and bottom anchor never rely on estimated row sizes.
+                VStack(alignment: .leading, spacing: 16) {
                     ForEach(model.messages) { message in
                         VStack(alignment: .leading, spacing: 12) {
                             Text(message.question)
@@ -531,11 +534,12 @@ struct ChroniclerPanel: View {
                             }
                         }
                     }
-                    Color.clear.frame(height: 1).id("end")
                 }
                 .padding(15)
+                .id("end")
             }
-            .scrollDisabled(inspecting)
+            // The modal overlay intercepts input. Disabling scrolling here would
+            // remove the macOS scroller and reflow all the text underneath it.
             .onChange(of: model.messages.count) {
                 if !inspecting { proxy.scrollTo("end", anchor: .bottom) }
             }
@@ -606,7 +610,7 @@ struct ChroniclerPanel: View {
                                 .frame(height: 32, alignment: .center)
                             ForEach(group.sources) { item in
                                 let link = ChronicleSourceBrowser.Link(exchangeID: exchangeID, sourceID: item.id, location: .list)
-                                Button { model.openSource(link) } label: {
+                                Button { openSource(link) } label: {
                                     HStack(spacing: 10) {
                                         citationBadge(item.number, link: link)
                                         Text(item.source.speaker ?? "Фрагмент записи")
@@ -616,12 +620,11 @@ struct ChroniclerPanel: View {
                                     }
                                     .padding(.horizontal, 5)
                                     .frame(height: 32)
-                                    .background(model.sourceBrowser.returnedLink == link ? accent.opacity(0.10) : .clear,
-                                                in: RoundedRectangle(cornerRadius: 7))
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
-                                .focusable(!inspecting)
+                                .textSelection(.disabled)
+                                .pointerStyle(.default)
                                 .focused($sourceFocus, equals: link)
                                 .help("Открыть источник \(item.number)")
                                 if item.id != group.sources.last?.id {
@@ -636,15 +639,23 @@ struct ChroniclerPanel: View {
             }
         }
         .background(paper, in: RoundedRectangle(cornerRadius: 13))
-        .overlay { RoundedRectangle(cornerRadius: 13).strokeBorder(Color.primary.opacity(0.10)) }
+        .overlay { RoundedRectangle(cornerRadius: 13).strokeBorder(Color.primary.opacity(0.10)).allowsHitTesting(false) }
+    }
+
+    private func openSource(_ link: ChronicleSourceBrowser.Link) {
+        // Keep keyboard navigation without forcing a focus ring after a mouse click.
+        restoreSourceFocus = NSApp.currentEvent?.type == .keyDown
+        model.openSource(link)
     }
 
     private func citationButton(_ number: Int, link: ChronicleSourceBrowser.Link) -> some View {
-        Button { model.openSource(link) } label: {
+        Button { openSource(link) } label: {
             citationBadge(number, link: link)
+                .contentShape(Rectangle())
         }
         .buttonStyle(ChronicleCitationButtonStyle(accent: accent))
-        .focusable(!inspecting)
+        .textSelection(.disabled)
+        .pointerStyle(.default)
         .focused($sourceFocus, equals: link)
         .help("Открыть источник \(number)")
         .accessibilityLabel("Источник \(number)")
@@ -653,7 +664,6 @@ struct ChroniclerPanel: View {
     private func citationBadge(_ number: Int, link: ChronicleSourceBrowser.Link) -> some View {
         let active = model.sourceBrowser.selection?.origin.exchangeID == link.exchangeID &&
                      model.sourceBrowser.selection?.source.id == link.sourceID
-        let returned = model.sourceBrowser.returnedLink == link
         return Text("\(number)")
             .font(.system(size: 11, weight: .semibold))
             .foregroundStyle(active ? paper : accent)
@@ -661,9 +671,6 @@ struct ChroniclerPanel: View {
             .padding(.horizontal, 5)
             .frame(height: 19)
             .background(active ? accent : accent.opacity(0.15), in: RoundedRectangle(cornerRadius: 4))
-            .overlay {
-                if returned { RoundedRectangle(cornerRadius: 4).strokeBorder(accent, lineWidth: 1) }
-            }
     }
 
     private var composer: some View {

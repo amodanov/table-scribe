@@ -9,7 +9,12 @@ enum ChronicleAgent {
     static func answer(question: String, scope: CampaignChronicle.Scope, sessions: [CampaignChronicle.Session],
                        provider: AIProvider, progress: @escaping @MainActor (ChronicleSearch.Metrics) -> Void = { _ in },
                        check: @escaping @MainActor () throws -> Void) async throws -> Answer {
-        try await withThrowingTaskGroup(of: Answer.self) { group in
+        // A valid archive can contain only summaries, with no dialogue to cite.
+        if !sessions.isEmpty && sessions.allSatisfy({ $0.fragments.isEmpty }) {
+            try await check()
+            return Answer(facts: [])
+        }
+        return try await withThrowingTaskGroup(of: Answer.self) { group in
             group.addTask {
                 let search = try ChronicleSearch(question: question, sessions: sessions, scope: scope, progress: progress, check: check)
                 try await search.verify()

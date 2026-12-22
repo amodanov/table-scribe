@@ -56,6 +56,7 @@ struct ChronicleCitationButtonStyle: ButtonStyle {
                 .overlay {
                     if hovered || pressed {
                         RoundedRectangle(cornerRadius: 4).strokeBorder(accent.opacity(0.65))
+                            .allowsHitTesting(false)
                     }
                 }
                 .onHover { hovered = $0 }

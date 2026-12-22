@@ -35,7 +35,7 @@ func testChronicle(in root: URL) async throws {
         return url
     }
     let old = try save(scope, 1, "original.md", note(id: oldID, date: "2026-12-01T10:00:00Z", owner: nil,
-                                                    summary: nil, text: "Вельмар у северных ворот."))
+                                                    summary: nil, text: "Вельмар у северных ворот.\n\n### Игрок · ID player\n\nВельмар передал письмо."))
     let enhanced = MarkdownArchive.enhancedURL(for: old)
     try note(id: oldID, date: "2026-12-01T10:00:00Z", owner: current.id,
              summary: "Вельмар ждёт у мельницы.", text: "Обработано.").write(to: enhanced, atomically: true, encoding: .utf8)
@@ -52,7 +52,21 @@ func testChronicle(in root: URL) async throws {
     precondition(sessions[1].file.resolvingSymlinksInPath().path == enhanced.resolvingSymlinksInPath().path, "Unexpected file: \(sessions[1].file.path) expected \(enhanced.path)")
     precondition(sessions[1].fragments[0].text.contains("северных"), "Unexpected fragment: \(sessions[1].fragments[0].text)")
     let sourceList = CampaignChronicle.sources(for: sessions, campaignID: current.id)
-    precondition(sourceList.count == 3 && sourceList.allSatisfy { $0.campaignID == current.id })
+    precondition(sourceList.map(\.text) == ["Вельмар у северных ворот.", "Вельмар передал письмо.", "Записано новое событие."])
+    precondition(sourceList.allSatisfy { $0.campaignID == current.id })
+    let onlySummary = CampaignChronicle.Session(id: oldID, number: 1, date: sessions[1].date,
+        summary: sessions[1].summary, file: enhanced, fragments: [])
+    precondition(CampaignChronicle.sources(for: [onlySummary], campaignID: current.id).isEmpty)
+    let noDialogue = try await ChronicleAgent.answer(question: "Где Вельмар?", scope: scope,
+        sessions: [onlySummary], provider: .openCodeDefault(), check: {})
+    precondition(noDialogue.isEmpty)
+    let dialogue = try ChronicleSearch(question: "Где мельница?", sessions: sessions, scope: scope, check: {})
+    let summaryMatch = try await dialogue.call("chronicle_search", arguments: ["terms": ["мельниц"]])
+    let summaryResult = try ChronicleSearch.object(summaryMatch)
+    precondition(summaryResult["total"] as? Int == 0)
+    _ = try await dialogue.call("chronicle_search", arguments: ["terms": ["письмо"]])
+    let context = try await dialogue.call("chronicle_read", arguments: ["ids": ["s2"]])
+    precondition(context.contains("северных") && !context.contains("мельницы"))
     let checked = try CampaignChronicle.validate(sessions[1], in: scope)
     precondition(checked.resolvingSymlinksInPath().path == enhanced.resolvingSymlinksInPath().path)
     let search = try ChronicleSearch(question: "Где Вельмар?", sessions: sessions, scope: scope, check: {})
@@ -65,9 +79,9 @@ func testChronicle(in root: URL) async throws {
             precondition(!payload.contains("мельницы"))
             return #"{"tool":"chronicle_search","arguments":{"terms":["вельмар","Velmar"]}}"#
         }
-        precondition(payload.contains("мельницы") && !payload.contains("новое событие"))
+        precondition(payload.contains("письмо") && !payload.contains("мельницы") && !payload.contains("новое событие"))
         if calls == 2 { return #"{"status":"found","facts":[{"text":"Ошибка","sources":["s3"]}]}"# }
-        return #"{"status":"found","facts":[{"text":"У ворот.","sources":["s1","s1"]},{"text":"Ждёт у мельницы.","sources":["s2"]}]}"#
+        return #"{"status":"found","facts":[{"text":"У ворот.","sources":["s1","s1"]},{"text":"Передал письмо.","sources":["s2"]}]}"#
     }
     precondition(calls == 3 && result.facts.count == 2 && result.sources.count == 2)
     for invalid in ["Неподтверждённый факт.", #"{"status":"found","facts":[]}"#,
