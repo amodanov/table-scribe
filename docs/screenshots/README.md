@@ -40,3 +40,19 @@
 | Длинный фрагмент | [Светлая](chronicler-sources-long-light.png) | [Тёмная](chronicler-sources-long-dark.png) |
 | Возврат к ответу | [Светлая](chronicler-sources-returned-light.png) | [Тёмная](chronicler-sources-returned-dark.png) |
 | Раскрытый список | [Светлая](chronicler-sources-expanded-light.png) | [Тёмная](chronicler-sources-expanded-dark.png) |
+
+
+## Ручной анализ сессии
+
+Снимки нативных представлений получены в тестовой сборке. Названия компании, результаты и счётчики приведены для демонстрации.
+
+| Состояние | Светлая тема | Тёмная тема |
+| --- | --- | --- |
+| Финальный экран, расшифровка готова | [Светлая](session-analysis-final-ready-light.png) | [Тёмная](session-analysis-final-ready-dark.png) |
+| Финальный экран, анализ идёт | [Светлая](session-analysis-final-running-light.png) | [Тёмная](session-analysis-final-running-dark.png) |
+| Финальный экран, обработка прервана | [Светлая](session-analysis-final-partial-light.png) | [Тёмная](session-analysis-final-partial-dark.png) |
+| Финальный экран, анализ завершён | [Светлая](session-analysis-final-done-light.png) | [Тёмная](session-analysis-final-done-dark.png) |
+| Хроника, ручной запуск | [Светлая](session-analysis-chronicle-ready-light.png) | [Тёмная](session-analysis-chronicle-ready-dark.png) |
+| Хроника, фоновый анализ | [Светлая](session-analysis-chronicle-running-light.png) | [Тёмная](session-analysis-chronicle-running-dark.png) |
+| Хроника, продолжение разметки | [Светлая](session-analysis-chronicle-partial-light.png) | [Тёмная](session-analysis-chronicle-partial-dark.png) |
+| Хроника, готовая запись | [Светлая](session-analysis-chronicle-done-light.png) | [Тёмная](session-analysis-chronicle-done-dark.png) |

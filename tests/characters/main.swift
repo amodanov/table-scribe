@@ -432,3 +432,4 @@ try testDiscordSetup()
 try await testStartupChecks()
 
 try await testChronicle(in: root)
+try await testSessionAnalysis(in: root)

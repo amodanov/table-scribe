@@ -188,7 +188,7 @@ enum CampaignChronicle {
         return values.isSymbolicLink != true && values.isRegularFile == true
     }
 
-    private static func readFile(_ url: URL, inside parent: URL) throws -> String {
+    static func readFile(_ url: URL, inside parent: URL) throws -> String {
         guard inside(url, parent), try isRegularFile(url) else { throw Failure.invalidNote }
         let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
         guard fd >= 0 else { throw Failure.invalidNote }

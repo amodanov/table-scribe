@@ -146,16 +146,18 @@ enum TrackTranscriber {
         return Outcome(entry: entry, failedTracks: failed)
     }
 
+    static func canJoin(_ previous: String, _ current: String, gapMilliseconds: Double) -> Bool {
+        !current.isEmpty && previous == current && gapMilliseconds <= 1_200
+    }
+
     static func assembleTurns(_ fragments: [Fragment]) -> [SpeakerTurn] {
         let ordered = fragments.sorted { $0.start < $1.start }
 
-        let maximumGap = 1_200.0
         var grouped: [Fragment] = []
         for fragment in ordered where fragment.text.unicodeScalars.contains(where: CharacterSet.alphanumerics.contains) {
             let previousIndex = grouped.count - 1
-            if let previous = grouped.last, !fragment.trackIdentifier.isEmpty,
-               previous.trackIdentifier == fragment.trackIdentifier,
-               fragment.start - previous.end <= maximumGap {
+            if let previous = grouped.last,
+               canJoin(previous.trackIdentifier, fragment.trackIdentifier, gapMilliseconds: fragment.start - previous.end) {
                 grouped[previousIndex].text += " " + fragment.text
                 grouped[previousIndex].end = max(previous.end, fragment.end)
             } else {

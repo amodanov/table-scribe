@@ -21,6 +21,7 @@ final class WaveformView: NSView {
         didSet { if oldValue != tint { needsDisplay = true } }
     }
     var showsAura = false
+    var showsSilenceLine = false
     private var aura = RecordingAuraEnvelope()
     private var auraTimer: Timer?
     private var lastFrame: TimeInterval = 0
@@ -71,6 +72,11 @@ final class WaveformView: NSView {
                          xRadius: height / 2, yRadius: height / 2).fill()
         }
         tint.setFill()
+        if showsSilenceLine, !current.levels.contains(where: { $0 > 0 }) {
+            let rect = NSRect(x: bounds.minX, y: bounds.midY - 0.5, width: bounds.width, height: 1)
+            NSBezierPath(roundedRect: rect, xRadius: 0.5, yRadius: 0.5).fill()
+            return
+        }
         let step = bounds.width / CGFloat(WaveformLevels.count)
         let barWidth = min(2, max(1, step - 1.5))
         for (index, level) in current.levels.enumerated() {

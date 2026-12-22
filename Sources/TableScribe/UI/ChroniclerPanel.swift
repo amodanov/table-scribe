@@ -14,6 +14,10 @@ final class ChroniclerState: ObservableObject {
     }
     @Published private(set) var scope: CampaignChronicle.Scope?
     @Published private(set) var sessions: [CampaignChronicle.Session] = []
+    @Published private(set) var refreshingArchive = false
+    @Published private(set) var analysisOptions = MarkdownArchive.Options()
+    @Published private(set) var analysisProviderConfigured = false
+    @Published private(set) var analysisSnapshots: [UUID: SessionAnalysis.Status] = [:]
     @Published private(set) var phase: ArchivePhase = .loading
     @Published var draft = ""
     @Published var search = ""
@@ -35,12 +39,15 @@ final class ChroniclerState: ObservableObject {
 
     func refresh(campaign: Campaign?, catalog: CampaignCatalog, force: Bool = false) {
         let settings = SettingsStore.loadSaved()
+        analysisOptions = settings?.markdownOptions ?? .init()
+        analysisProviderConfigured = settings?.archiveProvider?.isConfiguredForArchive == true
         let next: CampaignChronicle.Scope
         do {
             next = try CampaignChronicle.Scope(campaign: campaign, catalog: catalog, archive: settings?.historyArchiveFolder)
         } catch {
             if scope != nil { reset() }
             scope = nil
+            refreshingArchive = false
             sessions = []
             phase = .unavailable(error.localizedDescription)
             return
@@ -50,17 +57,31 @@ final class ChroniclerState: ObservableObject {
         if changed { reset() }
         scope = next
         archiveTask?.cancel()
-        phase = .loading
-        let read = Task.detached(priority: .utility) { try CampaignChronicle.load(next) }
+        refreshingArchive = true
+        if changed || phase != .loaded { phase = .loading }
+        let settled = SessionAnalysisCoordinator.shared.settled(in: next)
+        let read = Task.detached(priority: .utility) {
+            let sessions = try CampaignChronicle.load(next)
+            var snapshots: [UUID: SessionAnalysis.Status] = [:]
+            for session in sessions {
+                try Task.checkCancellation()
+                snapshots[session.id] = SessionAnalysis.inspect(session, scope: next)
+            }
+            return (sessions, snapshots)
+        }
         archiveTask = Task { [weak self] in
             do {
                 let found = try await withTaskCancellationHandler(operation: { try await read.value }, onCancel: { read.cancel() })
                 guard let self, !Task.isCancelled, self.scope == next else { return }
-                self.sessions = found
+                self.sessions = found.0
+                self.analysisSnapshots = found.1
+                SessionAnalysisCoordinator.shared.clearSettled(settled)
+                self.refreshingArchive = false
                 self.phase = .loaded
             } catch {
                 guard let self, !Task.isCancelled, self.scope == next else { return }
                 self.cancelQuestion()
+                self.refreshingArchive = false
                 self.sessions = []
                 self.phase = .unavailable(error.localizedDescription)
             }
@@ -76,6 +97,7 @@ final class ChroniclerState: ObservableObject {
         sourceBrowser = ChronicleSourceBrowser()
         collapsed = false
         sessions = []
+        analysisSnapshots = [:]
         fileError = nil
         revision = UUID()
     }
@@ -154,6 +176,19 @@ final class ChroniclerState: ObservableObject {
         return current == scope
     }
 
+    func analysisStatus(_ session: CampaignChronicle.Session, coordinator: SessionAnalysisCoordinator) -> SessionAnalysis.Status {
+        if let scope, let live = coordinator.jobs[SessionAnalysis.Key(scope, session.id)] {
+            return live
+        }
+        return analysisSnapshots[session.id] ?? .init(summaryReady: !session.summary.isEmpty)
+    }
+
+    func startAnalysis(_ session: CampaignChronicle.Session) {
+        guard let scope, scopeStillCurrent(scope) else { return }
+        let coordinator = SessionAnalysisCoordinator.shared
+        coordinator.start(session, scope: scope, previous: analysisStatus(session, coordinator: coordinator))
+    }
+
     func openFile(_ session: CampaignChronicle.Session) {
         guard let scope, scopeStillCurrent(scope) else { return }
         Task { [weak self] in
@@ -172,6 +207,7 @@ final class ChroniclerState: ObservableObject {
 struct ChroniclerPanel: View {
     @ObservedObject var model: ChroniclerState
     @ObservedObject var connection: ChronicleConnection
+    @ObservedObject private var analysis = SessionAnalysisCoordinator.shared
     let campaignName: String?
     let openAISettings: () -> Void
     let openArchiveSettings: () -> Void
@@ -366,9 +402,41 @@ struct ChroniclerPanel: View {
                     Spacer(minLength: 3)
                     Text("Сессия \(session.number)").font(.system(size: 11.5)).foregroundStyle(.secondary)
                 }
-                if session.summary.isEmpty {
-                    Text("Саммари не создано.").italic().foregroundStyle(.secondary)
-                } else {
+                let status = model.analysisStatus(session, coordinator: analysis)
+                let options = status.activeOptions ?? model.analysisOptions
+                let incomplete = status.needsWork(options)
+                if session.summary.isEmpty && !status.running {
+                    if !status.attempted || !options.usesAI {
+                        Text("Саммари не создано.").italic().foregroundStyle(.secondary)
+                    }
+                }
+                if status.running || (incomplete && status.attempted && status.total > 0 && options.usesAI) {
+                    SessionAnalysisStages(status: status, options: options)
+                }
+                if !status.running && (incomplete || session.summary.isEmpty && !options.usesAI) {
+                    if !status.sourceAvailable {
+                        Text("Исходная расшифровка недоступна. Проверьте папку архива.")
+                            .foregroundStyle(.secondary)
+                        Button("Настройки архива", action: openArchiveSettings).controlSize(.regular)
+                    } else if !options.usesAI {
+                        Text("Саммари и разметка реплик отключены.").foregroundStyle(.secondary)
+                        Button("Настройки анализа", action: openAISettings).controlSize(.regular)
+                    } else if !model.analysisProviderConfigured && (!status.needsPublication || status.needsSummary(options) || status.needsSpeech(options)) {
+                        Text("Чтобы запустить анализ, выберите профиль ИИ в настройках.").foregroundStyle(.secondary)
+                        Button("Настройки анализа", action: openAISettings).controlSize(.regular)
+                    } else {
+                        if status.attempted {
+                            Text(status.message(options)).foregroundStyle(Color(hex: colorScheme == .dark ? 0xffbf6c : 0xa25408))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Button { model.startAnalysis(session) } label: {
+                            Label(status.action(options), systemImage: status.attempted ? "arrow.clockwise" : "sparkles")
+                        }
+                        .buttonStyle(SessionAnalysisButtonStyle())
+                        .disabled(!model.analysisProviderConfigured && (status.needsSummary(options) || status.needsSpeech(options)))
+                    }
+                }
+                if !session.summary.isEmpty {
                     Text(chronicleReadable(session.summary))
                         .lineSpacing(3)
                         .textSelection(.enabled)

@@ -178,15 +178,7 @@ final class DiscordRecording: ObservableObject {
         let live = LiveRecognition(settings: settings)
         self.live = live
         liveMessage = nil
-        live.onFinalTurn = { [weak self] turn in
-            guard let self, turn.text.unicodeScalars.contains(where: CharacterSet.alphanumerics.contains) else { return }
-            // Overlapping speakers can finish out of order. Keep only the visible window sorted.
-            var recent = self.turns
-            let index = recent.firstIndex { ($0.start, $0.id) > (turn.start, turn.id) } ?? recent.endIndex
-            recent.insert(turn, at: index)
-            if recent.count > 160 { recent.removeFirst() }
-            self.turns = recent
-        }
+        live.onTurns = { [weak self] turns in self?.turns = turns }
         live.onChange = { [weak self, weak live] in
             guard let self, let live else { return }
             let message = live.incomplete ? "После сессии восстановим расшифровку по аудиодорожкам" : live.profileMessage
@@ -276,10 +268,12 @@ final class DiscordRecording: ObservableObject {
         case "speech":
             guard let live, let id = event.utterance, let track = event.track,
                   let number = event.number, let elapsed = event.elapsed, let end = event.end, let data = event.data,
-                  let voicedStart = event.voicedStart, let voicedEnd = event.voicedEnd else { return }
+                  let voicedStart = event.voicedStart, let voicedEnd = event.voicedEnd,
+                  let turnID = event.turnID, let final = event.final else { return }
             if id != receivedUtterances + 1 { live.incomplete = true }
             live.accept(id: id, track: track, number: number, elapsed: elapsed, end: end,
-                        voicedStart: voicedStart, voicedEnd: voicedEnd, encodedAudio: data)
+                        voicedStart: voicedStart, voicedEnd: voicedEnd, encodedAudio: data,
+                        turnID: turnID, final: final, breakBefore: event.breakBefore ?? false)
             receivedUtterances += 1
         case "speechComplete":
             speechComplete = event.utterance == receivedUtterances
@@ -396,6 +390,9 @@ final class DiscordRecording: ObservableObject {
         let muted: Bool?
         let paused: Bool?
         let utterance: Int?
+        let turnID: Int?
+        let final: Bool?
+        let breakBefore: Bool?
         let track: String?
         let number: Int?
         let elapsed: Int?

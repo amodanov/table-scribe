@@ -347,6 +347,7 @@ private struct PartyLauncherView: View {
     @ObservedObject var chronicle: ChroniclerState
     @ObservedObject var chronicleConnection: ChronicleConnection
     @ObservedObject private var updates = UpdateCoordinator.shared
+    @ObservedObject private var analysis = SessionAnalysisCoordinator.shared
     let openSettings: () -> Void
     let openDiscordSettings: () -> Void
     let openAISettings: () -> Void
@@ -397,6 +398,9 @@ private struct PartyLauncherView: View {
         .onReceive(NotificationCenter.default.publisher(for: HistoryStore.archiveDidFinish)) { _ in
             state.refreshChronicle(force: true)
         }
+        .onReceive(NotificationCenter.default.publisher(for: SessionAnalysisCoordinator.didPublish)) { _ in
+            state.refreshChronicle(force: true)
+        }
         .onExitCommand {
             if openMenu == nil, chronicle.tab != nil {
                 if !chronicle.dismissSource() { state.closeChronicle() }
@@ -409,13 +413,31 @@ private struct PartyLauncherView: View {
             if discord.showsSession {
                 DiscordSessionView(recording: discord, retry: state.recordDiscord,
                     chroniclerOpen: chronicle.tab != nil, replacesParticipants: chronicle.tab != nil && !wide,
-                    openChronicler: { state.showChronicle(.chronicler) }) {
+                    openChronicler: { state.showChronicle(.chronicler) },
+                    analysisStatus: finalAnalysisStatus,
+                    analysisOptions: chronicle.analysisOptions,
+                    analysisProviderConfigured: chronicle.analysisProviderConfigured,
+                    analysisLoading: chronicle.refreshingArchive || HistoryStore.shared.hasPendingArchiveJobs,
+                    startAnalysis: { if let session = finalSession { chronicle.startAnalysis(session) } },
+                    openAnalysisSettings: openChronicleSettings,
+                    openArchiveSettings: openArchiveSettings,
+                    openChronicle: { discord.returnToLauncher(); state.showChronicle(.chronicle) }) {
                     if chronicle.tab != nil && !wide { panel }
                 }
             } else {
                 launcher
             }
         }
+    }
+
+    private var finalSession: CampaignChronicle.Session? {
+        guard case .ready(let file, _) = discord.state,
+              let id = UUID(uuidString: file.deletingLastPathComponent().lastPathComponent) else { return nil }
+        return chronicle.sessions.first { $0.id == id }
+    }
+
+    private var finalAnalysisStatus: SessionAnalysis.Status? {
+        finalSession.map { chronicle.analysisStatus($0, coordinator: analysis) }
     }
 
     private var panel: some View {
@@ -663,7 +685,9 @@ private struct PartyLauncherView: View {
                     .help(chronicle.collapsed ? "Развернуть" : "Свернуть")
                 }
                 if !chronicle.collapsed {
-                    Text(latest.summary.isEmpty ? "Для этой сессии нет саммари. В хронике доступен полный файл." : chronicleReadable(latest.summary))
+                    Text(latest.summary.isEmpty
+                         ? (chronicle.analysisStatus(latest, coordinator: analysis).running ? "Идёт анализ сессии. За прогрессом можно следить в «Хронике»." : "Для этой сессии нет саммари. В хронике доступен полный файл.")
+                         : chronicleReadable(latest.summary))
                         .font(.system(size: 14))
                         .lineSpacing(3)
                         .lineLimit(3)

@@ -33,22 +33,36 @@ assert(Buffer.from(fragments[1].data, 'base64').equals(Buffer.concat(Array(100).
 
 for (let time = 4_000; time < 36_000; time += 20) first.append(loud, time);
 first.flush();
-assert.equal(fragments.length, 5);
-assert(fragments.every(fragment => fragment.end - fragment.elapsed <= 15_000));
-assert.equal(fragments.at(-1).voicedEnd, 36_000, 'Stopping publishes audio since the last automatic split.');
+const monologue = fragments.splice(2);
+assert.deepEqual(monologue.map(part => part.end), [9000, 14000, 19000, 24000, 29000, 34000, 36000]);
+assert(monologue.every(part => part.turnID === monologue[0].utterance && part.voicedStart === 4000));
+assert.deepEqual(monologue.map(part => part.final), [false, false, false, false, false, false, true]);
+assert(Buffer.concat(monologue.map(part => Buffer.from(part.data, 'base64'))).equals(Buffer.concat(Array(1600).fill(loud))));
+for (const duration of [5000, 25000, 30060, 300000]) {
+  const events = [];
+  const speaker = new Speech({ trackIdentifier: 'long', number: 3 }, () => ++nextID, event => events.push(event));
+  for (let t = 0; t < duration; t += 20) speaker.append(loud, t);
+  speaker.tick(duration + 1200);
+  assert.equal(events.at(-1).voicedEnd, duration);
+  assert.equal(events.filter(event => event.final).length, 1);
+  assert.equal(new Set(events.map(event => event.turnID)).size, 1);
+  assert.equal(Buffer.from(events.at(-1).data, 'base64').length, (duration % 5000) * 32);
+  assert.equal(events.reduce((n, event) => n + Buffer.from(event.data, 'base64').length, 0), duration * 32);
+}
+assert.equal(monologue.at(-1).voicedEnd, 36_000);
 
 for (let time = 40_000; time < 42_000; time += 20) first.append(quiet, time);
 first.flush();
-assert.equal(fragments.length, 5, 'Continuous quiet audio does not enter the transcript.');
+assert.equal(fragments.length, 2, 'Continuous quiet audio does not enter the transcript.');
 
 for (let frame = 0; frame < 3; frame++) first.append(loud, 43_000 + frame * 20);
 first.flush();
-assert.equal(fragments.length, 5, 'An impulse shorter than 80 ms is discarded.');
+assert.equal(fragments.length, 2, 'An impulse shorter than 80 ms is discarded.');
 
 for (let frame = 0; frame < 10; frame++) first.append(quiet, 44_000 + frame * 20);
 for (let frame = 0; frame < 4; frame++) first.append(loud, 44_200 + frame * 20);
 for (let frame = 0; frame < 61; frame++) first.append(quiet, 44_280 + frame * 20);
-assert.equal(fragments.length, 6);
+assert.equal(fragments.length, 3);
 assert.equal(fragments.at(-1).elapsed, 44_000, 'Quiet onset before the voice is preserved.');
 assert.equal(fragments.at(-1).end, 44_480, 'Continuous quiet background does not keep a chunk open.');
 assert.equal(fragments.at(-1).voicedStart, 44_200);
@@ -67,4 +81,19 @@ for (const interrupted of [false, true]) {
   assert.deepEqual(firstChunks.map(({ voicedStart, voicedEnd }) => [voicedStart, voicedEnd]),
     interrupted ? [[50_000, 50_200], [50_600, 50_800]] : [[50_000, 50_800]]);
 }
-console.log('Discord: separate speech, 20 ms RMS, 80 ms gate, quiet padding and bounded windows.');
+// A short pause straddles the 5 s boundary. Keep the samples on both
+// sides of it, including the missing packets represented by zeroes.
+const pauses = [];
+const paused = new Speech({ trackIdentifier: 'P', number: 4 }, () => ++nextID, e => pauses.push(e));
+for (let time = 0; time < 4800; time += 20) paused.append(loud, time);
+for (let time = 5300; time < 5600; time += 20) paused.append(other, time);
+paused.flush();
+assert.equal(pauses.length, 2);
+assert.equal(pauses[0].turnID, pauses[1].turnID);
+assert(Buffer.concat(pauses.map(p => Buffer.from(p.data, 'base64'))).equals(
+  Buffer.concat([...Array(240).fill(loud), Buffer.alloc(500 * 32), ...Array(15).fill(other)])));
+for (let time = 5600; time < 5800; time += 20) paused.append(loud, time);
+paused.flush();
+assert.notEqual(pauses[1].turnID, pauses[2].turnID);
+assert(pauses[2].breakBefore);
+console.log('Discord: separate speech, 5 s updates, stable turn IDs, exact stops, short tails and pauses.');

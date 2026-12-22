@@ -83,7 +83,7 @@ final class TableScribeController: NSObject, NSApplicationDelegate, NSMenuDelega
         updates.isBusy = { [weak self] in
             guard let self else { return false }
             return settings.hasActiveOperations || partyLauncher.isRecordingDiscord || RecordingResults.shared.usesModels
-                || HistoryStore.shared.hasPendingArchiveJobs
+                || HistoryStore.shared.hasPendingArchiveJobs || SessionAnalysisCoordinator.shared.hasRunningJobs
         }
         NotificationCenter.default.addObserver(self, selector: #selector(updatesDidChange(_:)),
                                                name: UpdateCoordinator.didChange, object: updates)

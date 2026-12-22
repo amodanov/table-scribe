@@ -2,7 +2,7 @@ const samplesPerMillisecond = 16;
 const bytesPerMillisecond = samplesPerMillisecond * 2;
 const frameSamples = 320;
 const minimumVoicedSamples = 1280;
-const maximumDuration = 15_000;
+const updateBytes = 5_000 * bytesPerMillisecond;
 const silenceTimeout = 1_200;
 const interruptionGap = 80;
 const padding = 200;
@@ -32,55 +32,73 @@ export class Speech {
     const voiced = energy >= samples * this.minimumPower;
     if (this.chunk) {
       const gap = elapsed - this.lastVoiceEnd;
-      if (gap >= silenceTimeout || elapsed - this.chunk.elapsed >= maximumDuration
-          || (voiced && gap >= interruptionGap && this.otherSpeakerSince(this.lastVoiceEnd))) this.flush();
+      if (gap >= silenceTimeout
+          || (voiced && gap >= interruptionGap && this.otherSpeakerSince(this.lastVoiceEnd))) this.flush(false);
     }
 
-    const frame = { pcm: Buffer.from(pcm), elapsed };
-    this.preroll = this.preroll.filter(part => elapsed - part.elapsed <= padding);
-    if (!this.chunk && voiced) {
-      this.chunk = { elapsed: this.preroll[0]?.elapsed ?? elapsed, voicedStart: elapsed, voicedSamples: 0, frames: this.preroll };
+    if (!this.chunk) {
+      this.preroll = this.preroll.filter(part => elapsed - part.elapsed <= padding);
+      if (!voiced) {
+        this.preroll.push({ pcm: Buffer.from(pcm), elapsed });
+        return;
+      }
+      this.chunk = { elapsed: this.preroll[0]?.elapsed ?? elapsed, voicedStart: elapsed,
+        voicedSamples: 0, buffers: [], bytes: 0, breakBefore: !!this.breakBefore };
+      this.breakBefore = false;
+      for (const part of this.preroll) this.add(part.pcm, part.elapsed);
       this.preroll = [];
     }
     const chunk = this.chunk;
-    if (chunk) {
-      if (voiced) {
-        this.lastVoiceEnd = elapsed + samples / samplesPerMillisecond;
-        chunk.voicedSamples += samples;
+    this.add(pcm, elapsed);
+    if (voiced) {
+      this.lastVoiceEnd = elapsed + samples / samplesPerMillisecond;
+      chunk.voicedSamples += samples;
+      // Send each sample once. Swift retains the overlapping recognition window.
+      if (chunk.bytes >= updateBytes && chunk.voicedSamples >= minimumVoicedSamples) {
+        const audio = Buffer.concat(chunk.buffers, chunk.bytes);
+        this.publish(chunk, audio.subarray(0, updateBytes), false);
+        chunk.elapsed += updateBytes / bytesPerMillisecond;
+        chunk.bytes -= updateBytes;
+        chunk.buffers = chunk.bytes ? [Buffer.from(audio.subarray(updateBytes))] : [];
       }
-      chunk.frames.push(frame);
-    } else {
-      this.preroll.push(frame);
     }
   }
 
-  tick(elapsed) {
-    if (this.chunk && elapsed - this.lastVoiceEnd >= silenceTimeout) this.flush();
+  add(pcm, elapsed) {
+    const chunk = this.chunk;
+    const expected = Math.round((elapsed - chunk.elapsed) * samplesPerMillisecond) * 2;
+    if (expected > chunk.bytes) {
+      chunk.buffers.push(Buffer.alloc(expected - chunk.bytes));
+      chunk.bytes = expected;
+    }
+    chunk.buffers.push(Buffer.from(pcm));
+    chunk.bytes += pcm.length;
   }
 
-  flush() {
+  tick(elapsed) {
+    if (this.chunk && elapsed - this.lastVoiceEnd >= silenceTimeout) this.flush(false);
+  }
+
+  flush(forced = true) {
+    if (forced) this.breakBefore = true;
     const chunk = this.chunk;
     this.chunk = undefined;
     this.preroll = [];
     if (!chunk || chunk.voicedSamples < minimumVoicedSamples) return;
+    const limit = Math.round((this.lastVoiceEnd + padding - chunk.elapsed) * samplesPerMillisecond) * 2;
+    // Even an empty tail closes a turn ending exactly on an update boundary.
+    this.publish(chunk, Buffer.concat(chunk.buffers, chunk.bytes).subarray(0, limit), true);
+  }
 
-    const frames = chunk.frames.filter(frame => frame.elapsed < this.lastVoiceEnd + padding);
-    let bytes = 0;
-    const buffers = [];
-    for (const frame of frames) {
-      const expected = Math.round((frame.elapsed - chunk.elapsed) * samplesPerMillisecond) * 2;
-      if (expected > bytes) {
-        buffers.push(Buffer.alloc(expected - bytes));
-        bytes = expected;
-      }
-      buffers.push(frame.pcm);
-      bytes += frame.pcm.length;
-    }
+  publish(chunk, pcm, final) {
+    const utterance = this.nextID();
+    chunk.turnID ??= utterance;
+    const end = Math.floor(chunk.elapsed + pcm.length / bytesPerMillisecond);
     this.send({
-      track: this.track.trackIdentifier, number: this.track.number, utterance: this.nextID(),
-      elapsed: Math.floor(chunk.elapsed), end: Math.floor(chunk.elapsed + bytes / bytesPerMillisecond),
-      voicedStart: Math.floor(chunk.voicedStart), voicedEnd: Math.floor(this.lastVoiceEnd),
-      data: Buffer.concat(buffers, bytes).toString('base64'),
+      track: this.track.trackIdentifier, number: this.track.number, utterance, turnID: chunk.turnID, final, breakBefore: chunk.breakBefore,
+      elapsed: Math.floor(chunk.elapsed), end,
+      voicedStart: Math.floor(chunk.voicedStart), voicedEnd: Math.min(end, Math.floor(this.lastVoiceEnd)),
+      data: pcm.toString('base64'),
     });
   }
 }

@@ -274,3 +274,133 @@ private func testChronicleSources() {
     precondition(groups[0].sources.map(\.number) == [1, 3] && groups[1].sources.map(\.number) == [2])
     print("OK: свёрнутые источники отдельно у каждого ответа, навигация, группировка и возврат к исходной ссылке")
 }
+
+@MainActor
+func testSessionAnalysis(in root: URL) async throws {
+    let vault = root.appendingPathComponent("analysis-vault", isDirectory: true)
+    let checkpoints = root.appendingPathComponent("analysis-checkpoints", isDirectory: true)
+    try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: true)
+    var catalog = CampaignCatalog()
+    let campaign = try catalog.update(id: nil, name: "Анализ")
+    let scope = try CampaignChronicle.Scope(campaign: campaign, catalog: catalog, archive: vault.path)
+    let speaker = UUID()
+    let entry = HistoryEntry(id: UUID(), date: Date(), text: "Три реплики", raw: nil, model: nil,
+        speakerTurns: [.init(profileID: speaker, text: "Атакую d20+5.", sourceName: "Герой"),
+                       .init(profileID: nil, text: "Да.", sourceName: "ГМ"),
+                       .init(profileID: nil, text: "1. Открываю [дверь].", sourceName: "Герой")],
+        partyName: campaign.name, campaignID: campaign.id)
+    let base = try MarkdownArchive.destination(for: entry, in: vault)
+    let report = MarkdownArchive.export([entry], to: vault)
+    precondition(report.saved == 1)
+    let raw = try Data(contentsOf: base)
+    let session = try CampaignChronicle.load(scope).first!
+    var input = try SessionAnalysis.Input(session: session, scope: scope, checkpointDirectory: checkpoints)
+    precondition(input.status.total == 3 && input.status.completed == 0)
+    precondition(input.entry.speakerTurns?.map(\.text) == entry.speakerTurns?.map(\.text))
+    precondition(input.entry.speakerTurns?.first?.profileID == speaker)
+    let options = MarkdownArchive.Options(includeSummary: true, classifySpeech: true, includeOriginal: true)
+    var settings = Settings()
+    let provider = AIProvider(name: "Fixture", kind: .openai, providerID: "", model: "fake", baseURL: "https://example.com/v1")
+    settings.providers = [provider]
+    settings.archiveProviderSelection.id = provider.id
+    settings.markdownOptions = options
+    var sent: [[Int]] = [], summaryCalls = 0, progressWrites = 0
+    let first = await withCheckedContinuation { continuation in
+        MarkdownArchiveAnalysis.prepare(input.entry, settings: settings, progress: { content in
+            progressWrites += 1
+            input.checkpoint.attempted = true
+            input.checkpoint.summary = content.summary
+            input.checkpoint.classifications = content.classifications
+            input.checkpoint.needsPublication = true
+            try! input.persist(in: checkpoints)
+        }, request: { _, prompt, text, completion in
+            DispatchQueue.main.async {
+                if prompt == MarkdownArchiveAnalysis.speechPrompt {
+                    let turns = try! JSONSerialization.jsonObject(with: Data(text.utf8)) as! [[String: Any]]
+                    let ids = turns.map { $0["id"] as! Int }
+                    sent.append(ids)
+                    if ids.contains(0) {
+                        completion(.success(#"[{"id":0,"parts":[{"kind":"action","text":"Атакую d20+5."}]},{"id":1,"parts":[{"kind":"unclassified","text":"Да."}]}]"#))
+                    } else { completion(.failure(URLError(.notConnectedToInternet))) }
+                } else { summaryCalls += 1; completion(.success("### События\n\nГерой атаковал.")) }
+            }
+        }, completion: { continuation.resume(returning: $0) })
+    }
+    precondition(summaryCalls == 1 && first.classifications.count == 2 && progressWrites >= 2)
+    precondition(sent == [[0, 1, 2], [2]])
+    // Simulate exit before publication. A fresh reader must recover both the summary
+    // and a valid unclassified turn, independent of the provider or batch cache.
+    var resumed = try SessionAnalysis.Input(session: session, scope: scope, checkpointDirectory: checkpoints)
+    precondition(resumed.status.summaryReady && resumed.status.completed == 2 && resumed.status.needsPublication)
+    settings.markdownOptions.batchSize = 1
+    settings.providers[0].model = "different-model"
+    sent = []
+    let completed = await withCheckedContinuation { continuation in
+        MarkdownArchiveAnalysis.prepare(resumed.entry, settings: settings,
+            initial: .init(options: settings.markdownOptions, summary: resumed.checkpoint.summary,
+                           classifications: resumed.checkpoint.classifications),
+            request: { _, prompt, text, completion in
+                DispatchQueue.main.async {
+                    precondition(prompt == MarkdownArchiveAnalysis.speechPrompt)
+                    let turns = try! JSONSerialization.jsonObject(with: Data(text.utf8)) as! [[String: Any]]
+                    sent.append(turns.map { $0["id"] as! Int })
+                    completion(.success(#"[{"id":2,"parts":[{"kind":"action","text":"1. Открываю [дверь]."}]}]"#))
+                }
+            }, completion: { continuation.resume(returning: $0) })
+    }
+    precondition(sent == [[2]] && completed.summary == first.summary && completed.classifications.count == 3)
+    resumed.checkpoint.summary = completed.summary
+    resumed.checkpoint.classifications = completed.classifications
+    try resumed.publish(completed, scope: scope)
+    resumed.checkpoint.needsPublication = false
+    try resumed.persist(in: checkpoints)
+    let afterRaw = try Data(contentsOf: base)
+    precondition(afterRaw == raw)
+    let loaded = try CampaignChronicle.load(scope)
+    precondition(loaded.count == 1 && loaded[0].summary.contains("Герой атаковал."))
+    let ready = try SessionAnalysis.Input(session: loaded[0], scope: scope, checkpointDirectory: checkpoints)
+    precondition(!ready.status.needsWork(options))
+    // Archive changes made during analysis must never be overwritten.
+    var conflict = ready
+    let edited = try String(contentsOf: ready.destination, encoding: .utf8) + "\n## Заметки ведущего\n\nРучная правка.\n"
+    try edited.write(to: ready.destination, atomically: true, encoding: .utf8)
+    do {
+        try conflict.publish(completed, scope: scope)
+        preconditionFailure("An edited note must survive analysis")
+    } catch CampaignChronicle.Failure.replaced {}
+    let kept = try String(contentsOf: ready.destination, encoding: .utf8)
+    precondition(kept == edited)
+
+    // When only summary is missing, never submit finished speech, including
+    // unclassified turns. Also check that legacy formatted notes can seed progress.
+    let summaryOnly = HistoryEntry(id: UUID(), date: Date(), text: entry.text, raw: nil, model: nil,
+                                   speakerTurns: entry.speakerTurns, partyName: campaign.name, campaignID: campaign.id)
+    let summaryBase = try MarkdownArchive.destination(for: summaryOnly, in: vault)
+    let classifyOnly = MarkdownArchive.Options(classifySpeech: true, keepBeforeAI: true)
+    let exported = MarkdownArchive.export([summaryOnly], to: vault, contents: [
+        summaryOnly.id: .init(options: classifyOnly, classifications: completed.classifications)
+    ])
+    precondition(exported.saved == 2 && FileManager.default.fileExists(atPath: summaryBase.path))
+    let summarySession = try CampaignChronicle.load(scope).first { $0.id == summaryOnly.id }!
+    var prepared = try SessionAnalysis.Input(session: summarySession, scope: scope, checkpointDirectory: checkpoints)
+    precondition(prepared.status.completed == 2 && !prepared.status.summaryReady)
+    prepared.checkpoint.classifications = completed.classifications
+    prepared.checkpoint.attempted = true
+    try prepared.persist(in: checkpoints)
+    let afterRestart = try SessionAnalysis.Input(session: summarySession, scope: scope, checkpointDirectory: checkpoints)
+    precondition(afterRestart.status.action(options) == "Повторить создание саммари")
+    var requestedSummary = 0
+    let finalSummary = await withCheckedContinuation { continuation in
+        MarkdownArchiveAnalysis.prepare(afterRestart.entry, settings: settings, initial: .init(options: options,
+            classifications: afterRestart.checkpoint.classifications), request: { _, prompt, _, completion in
+                DispatchQueue.main.async {
+                    precondition(prompt != MarkdownArchiveAnalysis.speechPrompt)
+                    requestedSummary += 1
+                    completion(.success("Сессия завершена."))
+                }
+            }, completion: { continuation.resume(returning: $0) })
+    }
+    precondition(finalSummary.summary == "Сессия завершена." && requestedSummary == 1
+                 && finalSummary.classifications == completed.classifications)
+    print("OK: ручной анализ — сохранение этапов, повтор только пропущенной реплики, смена модели и защита Markdown")
+}

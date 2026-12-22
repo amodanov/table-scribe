@@ -4,12 +4,11 @@ import Darwin
 protocol LiveWhisperEngine: AnyObject {
     func prepare(_ completion: @escaping (Bool) -> Void)
     func recognize(_ pcm: Data, language: String, prompt: String,
-                   completion: @escaping (Result<String, Error>) -> Void)
+                   completion: @escaping (Result<WhisperTranscript, Error>) -> Void)
 }
 
 /// Локальный сервер, который держит модель загруженной до завершения сессии.
 final class WhisperServer: LiveWhisperEngine {
-    private struct Response: Decodable { let text: String }
     private let modelPath: String
     private let session: URLSession
     private var process: Process?
@@ -95,13 +94,13 @@ final class WhisperServer: LiveWhisperEngine {
     }
 
     func recognize(_ pcm: Data, language: String, prompt: String,
-                   completion: @escaping (Result<String, Error>) -> Void) {
+                   completion: @escaping (Result<WhisperTranscript, Error>) -> Void) {
         guard let endpoint else { completion(.failure(URLError(.cannotConnectToHost))); return }
         let boundary = "TableScribe-" + UUID().uuidString
         var body = Data()
         let fields = [
-            ("language", language), ("response_format", "json"), ("translate", "false"),
-            ("temperature", "0"), ("temperature_inc", "0"), ("no_timestamps", "true"),
+            ("language", language), ("response_format", "verbose_json"), ("translate", "false"),
+            ("temperature", "0"), ("temperature_inc", "0"), ("no_timestamps", "false"),
             ("beam_size", "5"), ("best_of", "5"), ("suppress_nst", "true")
         ] + (prompt.isEmpty ? [] : [("prompt", prompt)])
         for (name, value) in fields {
@@ -118,7 +117,7 @@ final class WhisperServer: LiveWhisperEngine {
             let result = Result {
                 if let error { throw error }
                 guard (response as? HTTPURLResponse)?.statusCode == 200, let data else { throw URLError(.badServerResponse) }
-                return try JSONDecoder().decode(Response.self, from: data).text.trimmingCharacters(in: .whitespacesAndNewlines)
+                return try JSONDecoder().decode(WhisperTranscript.self, from: data)
             }
             DispatchQueue.main.async { completion(result) }
         }.resume()

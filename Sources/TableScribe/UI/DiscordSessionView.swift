@@ -7,6 +7,14 @@ struct DiscordSessionView<SidePanel: View>: View {
     let chroniclerOpen: Bool
     let replacesParticipants: Bool
     let openChronicler: () -> Void
+    let analysisStatus: SessionAnalysis.Status?
+    let analysisOptions: MarkdownArchive.Options
+    let analysisProviderConfigured: Bool
+    let analysisLoading: Bool
+    let startAnalysis: () -> Void
+    let openAnalysisSettings: () -> Void
+    let openArchiveSettings: () -> Void
+    let openChronicle: () -> Void
     @ViewBuilder let sidePanel: () -> SidePanel
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -73,10 +81,13 @@ struct DiscordSessionView<SidePanel: View>: View {
                         .frame(width: 332)
                     }
                 } else {
-                    statusPanel
-                        .overlay(alignment: .trailing) {
-                            if replacesParticipants { sidePanel().frame(width: 332) }
+                    HStack(spacing: 0) {
+                        statusPanel
+                        if replacesParticipants {
+                            Divider()
+                            sidePanel().frame(width: 332)
                         }
+                    }
                 }
             }
         }
@@ -201,7 +212,8 @@ struct DiscordSessionView<SidePanel: View>: View {
                                         Text(time(turn.start)).font(.caption.monospacedDigit())
                                             .foregroundStyle(.secondary)
                                     }
-                                    Text(turn.text)
+                                    let separator = turn.stable.isEmpty || turn.draft.isEmpty ? "" : " "
+                                    (Text(turn.stable) + Text(separator + turn.draft).foregroundColor(.secondary))
                                         .font(.system(size: 13))
                                         .textSelection(.enabled)
                                 }
@@ -294,21 +306,12 @@ struct DiscordSessionView<SidePanel: View>: View {
 
     private func participantRow(_ participant: DiscordRecording.Participant, now: TimeInterval) -> some View {
         let speaking = recording.isSpeaking(participant, at: now)
-        return HStack(spacing: 10) {
+        return HStack(alignment: .center, spacing: 10) {
             avatar(participant.name, id: participant.id, speaking: speaking)
             VStack(alignment: .leading, spacing: 3) {
-                HStack {
-                    Text(participant.name).font(.system(size: 13, weight: .semibold))
-                        .lineLimit(1)
-                        .help(participant.name)
-                    Spacer(minLength: 3)
-                    if participant.muted {
-                        Image(systemName: "mic.slash").foregroundStyle(.secondary)
-                            .accessibilityLabel("Микрофон выключен")
-                    } else if speaking {
-                        speakingIcon(spectrum(for: participant, at: now)).accessibilityLabel("Говорит")
-                    }
-                }
+                Text(participant.name).font(.system(size: 13, weight: .semibold))
+                    .lineLimit(1)
+                    .help(participant.name)
                 if participant.id == recording.gmID {
                     HStack(spacing: 5) {
                         Text("Гейммастер")
@@ -319,6 +322,8 @@ struct DiscordSessionView<SidePanel: View>: View {
                     characterMenu(participant)
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            participantAudioIndicator(participant, speaking: speaking, now: now)
             Toggle("Запись · \(participant.name)", isOn: Binding(
                 get: { recording.participants[participant.id]?.included ?? false },
                 set: { recording.include(participant.id, $0) }
@@ -328,6 +333,20 @@ struct DiscordSessionView<SidePanel: View>: View {
         }
         .foregroundStyle(participant.included ? Color.primary : Color.secondary)
         .frame(height: 60)
+    }
+
+    private func participantAudioIndicator(_ participant: DiscordRecording.Participant,
+                                           speaking: Bool, now: TimeInterval) -> some View {
+        ZStack {
+            if participant.muted {
+                Image(systemName: "mic.slash").foregroundStyle(.secondary)
+                    .accessibilityLabel("Микрофон выключен")
+            } else if case .recording = recording.state, participant.included, !recording.paused {
+                speakingIcon(speaking ? spectrum(for: participant, at: now) : [], showsSilenceLine: true)
+                    .accessibilityLabel(speaking ? "Говорит" : "Микрофон включён, тишина")
+            }
+        }
+        .frame(width: 38, height: 15, alignment: .center)
     }
 
     private func characterMenu(_ participant: DiscordRecording.Participant) -> some View {
@@ -382,11 +401,15 @@ struct DiscordSessionView<SidePanel: View>: View {
     }
 
     @ViewBuilder
-    private func speakingIcon(_ spectrum: [CGFloat]) -> some View {
+    private func speakingIcon(_ spectrum: [CGFloat], showsSilenceLine: Bool = false) -> some View {
         if reduceMotion {
-            Image(systemName: "waveform").foregroundStyle(activeColor)
+            if showsSilenceLine && !spectrum.contains(where: { $0.isFinite && $0 > 0 }) {
+                Capsule().fill(activeColor).frame(width: 38, height: 1)
+            } else {
+                Image(systemName: "waveform").foregroundStyle(activeColor)
+            }
         } else {
-            DiscordSpeakingWave(spectrum: spectrum, color: NSColor(activeColor))
+            DiscordSpeakingWave(spectrum: spectrum, color: NSColor(activeColor), showsSilenceLine: showsSilenceLine)
                 .frame(width: 38, height: 15)
         }
     }
@@ -429,12 +452,7 @@ struct DiscordSessionView<SidePanel: View>: View {
                 Text("Распознаём речь").font(.title2.bold())
                 Text(message).foregroundStyle(.secondary)
             case .ready(let file, let message):
-                Image(systemName: "checkmark.circle").font(.largeTitle).foregroundStyle(activeColor)
-                Text("Расшифровка готова").font(.title2.bold())
-                if message != "Расшифровка готова." { Text(message).foregroundStyle(.secondary) }
-                Button("Открыть расшифровку") { NSWorkspace.shared.open(file) }
-                    .buttonStyle(.borderedProminent)
-                Button("На главный экран", action: recording.returnToLauncher).buttonStyle(.link)
+                readyPanel(file: file, message: message)
             case .failed(let message, let directory):
                 Image(systemName: "exclamationmark.triangle").font(.largeTitle).foregroundStyle(.orange)
                 Text(recording.channelName.isEmpty ? "Бот не смог войти в канал" : "Расшифровка не готова")
@@ -453,6 +471,75 @@ struct DiscordSessionView<SidePanel: View>: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    @ViewBuilder private func readyPanel(file: URL, message: String) -> some View {
+        let status = analysisStatus ?? .init(sourceAvailable: false)
+        let options = status.activeOptions ?? analysisOptions
+        let done = options.usesAI && status.sourceAvailable && !status.needsWork(options)
+        let interrupted = options.usesAI && status.attempted && status.needsWork(options) && !status.running
+        let canStart = status.sourceAvailable && options.usesAI && !status.running
+            && (analysisProviderConfigured || status.needsPublication && !status.needsSummary(options) && !status.needsSpeech(options))
+        Image(systemName: status.running ? "waveform.circle" : interrupted ? "exclamationmark.triangle" : "checkmark.circle")
+            .font(.system(size: 33)).foregroundStyle(interrupted ? .orange : activeColor)
+        Text(status.running ? "Идёт анализ сессии" : done ? "Анализ завершён" : interrupted ? "Анализ не завершён" : "Расшифровка готова")
+            .font(.title2.bold())
+        if message != "Расшифровка готова." { Text(message).foregroundStyle(.secondary) }
+        if status.running || interrupted {
+            SessionAnalysisStages(status: status, options: options).frame(width: 304).padding(.vertical, 8)
+            Text(status.running ? "Анализ продолжится в фоне.\nЗа прогрессом можно следить в «Хронике»." : status.message(options))
+                .foregroundStyle(.secondary)
+        } else if done {
+            Text("Результаты анализа сохранены в «Хронике».").foregroundStyle(.secondary)
+        } else if options.usesAI {
+            if analysisLoading && !status.sourceAvailable {
+                ProgressView().controlSize(.small)
+                Text("Сохраняем расшифровку в архив…").foregroundStyle(.secondary)
+            } else if !status.sourceAvailable {
+                Text("Для анализа требуется сохранённая расшифровка в архиве Markdown.").foregroundStyle(.secondary)
+            } else if !analysisProviderConfigured {
+                Text("Чтобы запустить анализ, выберите профиль ИИ в настройках.").foregroundStyle(.secondary)
+            } else {
+                Text(options.includeSummary && options.classifySpeech ? "ИИ подготовит саммари и разметит реплики персонажей."
+                     : options.includeSummary ? "ИИ подготовит саммари сессии." : "ИИ разметит реплики персонажей.")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                analysisActions(status: status, options: options, done: done, canStart: canStart, file: file)
+            }.fixedSize(horizontal: true, vertical: false)
+            VStack(spacing: 8) {
+                analysisActions(status: status, options: options, done: done, canStart: canStart, file: file)
+            }
+        }
+        .padding(.top, 8)
+        if !status.running {
+            Button("На главный экран", action: recording.returnToLauncher).buttonStyle(.link).foregroundStyle(activeColor)
+        }
+    }
+
+    @ViewBuilder private func analysisActions(status: SessionAnalysis.Status, options: MarkdownArchive.Options,
+                                               done: Bool, canStart: Bool, file: URL) -> some View {
+        if status.running {
+            Button("На главный экран", action: recording.returnToLauncher)
+                .buttonStyle(SessionAnalysisButtonStyle(height: 34))
+        } else if done {
+            Button(action: openChronicle) { Label("Открыть хронику", systemImage: "book") }
+                .buttonStyle(SessionAnalysisButtonStyle(height: 34))
+        } else if canStart {
+            Button(action: startAnalysis) {
+                Label(status.action(options), systemImage: status.attempted ? "arrow.clockwise" : "sparkles")
+            }
+            .buttonStyle(SessionAnalysisButtonStyle(height: 34))
+        } else if options.usesAI && !analysisLoading {
+            Button(action: status.sourceAvailable ? openAnalysisSettings : openArchiveSettings) {
+                Label(status.sourceAvailable ? "Настройки анализа" : "Настройки архива", systemImage: "gearshape")
+            }
+            .buttonStyle(SessionAnalysisButtonStyle(height: 34))
+        }
+        Button("Открыть расшифровку") { NSWorkspace.shared.open(file) }
+            .buttonStyle(SessionAnalysisButtonStyle(prominent: false, height: 34))
+    }
+
     private func time(_ seconds: TimeInterval) -> String {
         let value = Int(seconds)
         return String(format: "%02d:%02d:%02d", value / 3600, value / 60 % 60, value % 60)
@@ -463,10 +550,12 @@ struct DiscordSessionView<SidePanel: View>: View {
 private struct DiscordSpeakingWave: NSViewRepresentable {
     let spectrum: [CGFloat]
     let color: NSColor
+    let showsSilenceLine: Bool
 
     func makeNSView(context: Context) -> WaveformView {
         let view = WaveformView()
         view.showsAura = true
+        view.showsSilenceLine = showsSilenceLine
         return view
     }
 

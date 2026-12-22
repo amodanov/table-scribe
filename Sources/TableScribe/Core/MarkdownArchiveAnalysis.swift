@@ -17,16 +17,27 @@ extension AIProvider {
 
 enum MarkdownArchiveAnalysis {
     typealias Content = MarkdownArchive.Content
+    typealias Request = (AIProvider, String, String, @escaping (Result<String, Error>) -> Void) -> Void
+
+    static func generate(_ provider: AIProvider, _ system: String, _ text: String,
+                         _ completion: @escaping (Result<String, Error>) -> Void) {
+        AIClient.generate(provider: provider, system: system, text: text, recordUsage: true, completion: completion)
+    }
 
     static func prepare(_ entry: HistoryEntry, settings: Settings,
+                        initial: Content = .init(),
+                        progress: ((Content) -> Void)? = nil,
+                        request: @escaping Request = generate,
                         completion: @escaping (Content) -> Void) {
         let options = settings.markdownOptions
         guard options.usesAI,
               let provider = settings.archiveProvider, provider.isConfiguredForArchive else {
-            completion(Content(options: options))
+            var unchanged = initial
+            unchanged.options = options
+            completion(unchanged)
             return
         }
-        let job = AnalysisJob(entry: entry, provider: provider, settings: settings, completion: completion)
+        let job = AnalysisJob(entry: entry, provider: provider, settings: settings, initial: initial, progress: progress, request: request, completion: completion)
         job.start()
     }
 
@@ -77,6 +88,12 @@ enum MarkdownArchiveAnalysis {
     // Keep numbers with decimal separators and game notation such as d20+5 or −2 intact.
     private static let wordPattern = try! NSRegularExpression(
         pattern: #"[-−]?[0-9]+(?:[.,][0-9]+)+|[-−][0-9]+|[\p{L}\p{M}\p{N}]+|[+%&/#@]|[\p{S}]"#)
+
+    static func matches(_ parts: [Content.Part], text: String) -> Bool {
+        let fragments = parts.map { wordsForComparison($0.text) }
+        return !parts.isEmpty && fragments.allSatisfy { !$0.isEmpty }
+            && fragments.joined().elementsEqual(wordsForComparison(text))
+    }
 
     private static func wordsForComparison(_ text: String) -> [String] {
         let normalized = text.lowercased().precomposedStringWithCanonicalMapping as NSString
@@ -275,6 +292,8 @@ enum MarkdownArchiveAnalysis {
         private let entry: HistoryEntry
         private let provider: AIProvider
         private let completion: (Content) -> Void
+        private let progress: ((Content) -> Void)?
+        private let request: Request
         private var content: Content
         private let started = Date()
         private var pending: Int
@@ -287,20 +306,26 @@ enum MarkdownArchiveAnalysis {
         private var summaryRequests = 0
 
         init(entry: HistoryEntry, provider: AIProvider, settings: Settings,
+             initial: Content, progress: ((Content) -> Void)?, request: @escaping Request,
              completion: @escaping (Content) -> Void) {
             self.entry = entry
             self.provider = provider
             self.completion = completion
             let options = settings.markdownOptions
-            content = Content(options: options)
-            pending = (options.includeSummary ? 1 : 0) + (options.classifySpeech ? 1 : 0)
+            self.progress = progress
+            self.request = request
+            content = initial
+            content.options = options
+            pending = (options.includeSummary && content.summary == nil ? 1 : 0) + (options.classifySpeech ? 1 : 0)
         }
 
         func start() {
-            if content.options.includeSummary {
+            guard pending > 0 else { completion(content); return }
+            if content.options.includeSummary && content.summary == nil {
                 let source = entry.displayText
                 summarize(source, prompt: partySummaryPrompt, maySplit: true) { [self] value in
                     content.summary = value
+                    progress?(content)
                     Log.write("archive AI summary: model=\(provider.model) requests=\(summaryRequests) chars=\(source.count) success=\(value != nil) elapsed=\(Int(Date().timeIntervalSince(started) * 1000))ms")
                     finishPart()
                 }
@@ -317,12 +342,19 @@ enum MarkdownArchiveAnalysis {
 
         private func summarize(_ text: String, prompt: String, maySplit: Bool,
                                completion: @escaping (String?) -> Void) {
-            summaryRequests += 1
             let instruction = prompt + summaryOutputInstruction
-            AIClient.generate(provider: provider, system: instruction, text: text,
-                              recordUsage: true) { [self] result in
+            let cache = cacheURL(prompt: instruction, input: text)
+            if progress != nil, let saved = try? String(contentsOf: cache, encoding: .utf8), !saved.isEmpty {
+                completion(saved)
+                return
+            }
+            summaryRequests += 1
+            request(provider, instruction, text) { [self] result in
                 switch result {
-                case .success(let answer): completion(finalMarkdown(answer))
+                case .success(let answer):
+                    let value = finalMarkdown(answer)
+                    if progress != nil, let value { try? Data(value.utf8).write(to: cache, options: .atomic) }
+                    completion(value)
                 case .failure(let error) where maySplit && AIClient.isContextLimit(error) && text.count > 1_000:
                     let limit = min(32_000, text.count / 2)
                     let pieces = splitSummarySource(text, limit: limit)
@@ -364,6 +396,10 @@ enum MarkdownArchiveAnalysis {
         }
 
         private func classify(_ batch: [Utterance], retry: Bool, completion: @escaping () -> Void) {
+            guard batch.contains(where: { content.classifications[$0.id] == nil }) else {
+                DispatchQueue.main.async(execute: completion)
+                return
+            }
             let encoder = JSONEncoder()
             encoder.outputFormatting = .sortedKeys
             guard let data = try? encoder.encode(batch) else { completion(); return }
@@ -373,20 +409,21 @@ enum MarkdownArchiveAnalysis {
                 .flatMap { try? JSONDecoder().decode([Classification].self, from: $0) }
                 .map { validated($0, matching: batch) } ?? [:]
             content.classifications.merge(saved) { old, _ in old }
-            let unresolved = batch.filter { saved[$0.id] == nil }
+            if !saved.isEmpty { progress?(content) }
+            let unresolved = batch.filter { content.classifications[$0.id] == nil }
             if !saved.isEmpty { cacheHits += 1 }
             guard !unresolved.isEmpty else {
                 DispatchQueue.main.async(execute: completion)
                 return
             }
-            guard let request = try? encoder.encode(unresolved) else { completion(); return }
+            guard let payload = try? encoder.encode(unresolved) else { completion(); return }
             requests += 1
             if retry { retries += 1 }
-            AIClient.generate(provider: provider, system: speechPrompt, text: String(decoding: request, as: UTF8.self),
-                              recordUsage: true) { [self] result in
+            request(provider, speechPrompt, String(decoding: payload, as: UTF8.self)) { [self] result in
                 if case .success(let answer) = result {
                     let verified = classifications(from: answer, matching: unresolved)
                     content.classifications.merge(verified) { old, _ in old }
+                    if !verified.isEmpty { progress?(content) }
                 }
                 let missing = batch.filter { content.classifications[$0.id] == nil }
                 func persist() {
