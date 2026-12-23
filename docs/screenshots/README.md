@@ -29,6 +29,14 @@
 | Идёт поиск | [Светлая](chronicler-debug-loading-light.png) | [Тёмная](chronicler-debug-loading-dark.png) |
 | Лимит поиска | [Светлая](chronicler-debug-error-light.png) | [Тёмная](chronicler-debug-error-dark.png) |
 
+## Поле вопроса Летописца
+
+| Состояние | Светлая тема | Тёмная тема |
+| --- | --- | --- |
+| Пустое поле | [Светлая](chronicler-input-idle-light.png) | [Тёмная](chronicler-input-idle-dark.png) |
+| Поле в фокусе | [Светлая](chronicler-input-focus-light.png) | [Тёмная](chronicler-input-focus-dark.png) |
+| Вопрос в две строки | [Светлая](chronicler-input-multiline-light.png) | [Тёмная](chronicler-input-multiline-dark.png) |
+
 ## Просмотр источников
 
 Снимки интерфейса с демонстрационной перепиской. Нижняя панель не заменяет чат, а открывается поверх него.

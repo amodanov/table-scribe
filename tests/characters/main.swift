@@ -1,5 +1,10 @@
 import Foundation
 
+if CommandLine.arguments.dropFirst().first == "app-server" {
+    try simulateChronicleCodex()
+    exit(0)
+}
+
 let root = FileManager.default.temporaryDirectory.appendingPathComponent("tablescribe-catalog-\(UUID())")
 try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
 defer { try? FileManager.default.removeItem(at: root) }

@@ -84,8 +84,9 @@ final class DebugChronicleView: NSStackView {
                 self.elapsed.stringValue = self.decimal(snapshot.elapsed) + " с"
             }
         case .answered:
-            state.stringValue = "Ответ получен"
+            state.stringValue = snapshot.metrics.correction == nil ? "Ответ получен" : "Ответ исправлен"
             state.textColor = .systemGreen
+        case .partial: state.stringValue = "Часть фактов отклонена"
         case .missing:
             state.stringValue = "Сведения не найдены"
             state.textColor = .secondaryLabelColor
@@ -94,7 +95,11 @@ final class DebugChronicleView: NSStackView {
             state.textColor = .secondaryLabelColor
         case .limit: state.stringValue = "Превышен лимит поиска"
         case .timeout: state.stringValue = "Истекло время поиска"
-        case .invalidAnswer: state.stringValue = "Ответ не подтверждён"
+        case .invalidAnswer: state.stringValue = "Неверный формат ответа"
+        case .invalidSource: state.stringValue = "Неверные ссылки на реплики"
+        case .invalidTool: state.stringValue = "Ошибка вызова инструмента"
+        case .agent: state.stringValue = "Ошибка запуска Codex"
+        case .provider: state.stringValue = "Ошибка ИИ-провайдера"
         case .failed: state.stringValue = "Ошибка поиска"
         }
     }

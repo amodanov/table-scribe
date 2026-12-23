@@ -8,7 +8,8 @@ final class ChronicleDiagnostics {
     static let shared = ChronicleDiagnostics()
 
     enum Outcome: Equatable {
-        case searching, answered, missing, cancelled, limit, timeout, invalidAnswer, failed
+        case searching, answered, partial, missing, cancelled, limit, timeout
+        case invalidAnswer, invalidSource, invalidTool, agent, provider, failed
     }
 
     struct Snapshot {
@@ -43,13 +44,18 @@ final class ChronicleDiagnostics {
         switch result {
         case .success(let answer):
             snapshot.sources = answer.sources.count
-            snapshot.outcome = answer.isEmpty ? .missing : .answered
+            snapshot.outcome = answer.isEmpty ? .missing : (snapshot.metrics.partial ? .partial : .answered)
         case .failure(let error):
             switch error {
             case is CancellationError: snapshot.outcome = .cancelled
             case CampaignChronicle.Failure.limit: snapshot.outcome = .limit
             case CampaignChronicle.Failure.timeout: snapshot.outcome = .timeout
             case CampaignChronicle.Failure.invalidAnswer: snapshot.outcome = .invalidAnswer
+            case CampaignChronicle.Failure.invalidSource: snapshot.outcome = .invalidSource
+            case CampaignChronicle.Failure.invalidTool: snapshot.outcome = .invalidTool
+            case CampaignChronicle.Failure.agent: snapshot.outcome = .agent
+            case CampaignChronicle.Failure.provider, is ChatGPTError, is OpenCodeProvider.Failure,
+                 is AIClient.AIError, is URLError: snapshot.outcome = .provider
             default: snapshot.outcome = .failed
             }
         }

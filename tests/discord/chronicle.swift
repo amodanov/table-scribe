@@ -64,6 +64,17 @@ func testChronicle(in root: URL) async throws {
     let summaryMatch = try await dialogue.call("chronicle_search", arguments: ["terms": ["мельниц"]])
     let summaryResult = try ChronicleSearch.object(summaryMatch)
     precondition(summaryResult["total"] as? Int == 0)
+    precondition(summaryResult["suggestedSessions"] as? [Int] == [1] && !summaryMatch.contains("мельницы"))
+    let otherSession = try await dialogue.call("chronicle_search", arguments: ["terms": ["мельниц"], "session": 2])
+    let otherResult = try ChronicleSearch.object(otherSession)
+    precondition(otherResult["suggestedSessions"] == nil)
+    let hintMetrics = await dialogue.metrics
+    precondition(hintMetrics.fragments == 0)
+    do {
+        _ = try await dialogue.validate(#"{"status":"found","facts":[{"text":"Мельница","sources":["s1"]}]}"#)
+        preconditionFailure("A session hint cannot verify a fact")
+    } catch CampaignChronicle.Failure.invalidSource {}
+    try await testChronicleRepair(scope: scope, sessions: sessions)
     _ = try await dialogue.call("chronicle_search", arguments: ["terms": ["письмо"]])
     let context = try await dialogue.call("chronicle_read", arguments: ["ids": ["s2"]])
     precondition(context.contains("северных") && !context.contains("мельницы"))
@@ -88,11 +99,13 @@ func testChronicle(in root: URL) async throws {
                     #"{"status":"found","facts":[{"text":"Факт","sources":["s3"]}]}"#,
                     #"{"status":"found","facts":[{"text":"Факт","sources":["s1","s999"]}]}"#,
                     #"{"status":"found","facts":[{"text":"Факт","sources":[]}]}"#] {
-        do { _ = try await search.finish(invalid); preconditionFailure("Accepted invalid answer") }
-        catch CampaignChronicle.Failure.invalidAnswer {}
+        do { _ = try await search.validate(invalid); preconditionFailure("Accepted invalid answer") }
+        catch let failure as CampaignChronicle.Failure {
+            precondition(failure == (invalid.contains("sources") ? .invalidSource : .invalidAnswer))
+        }
     }
-    let missing = try await search.finish(#"{"status":"not_found","facts":[]}"#)
-    precondition(missing.isEmpty)
+    let missing = try await search.validate(#"{"status":"not_found","facts":[]}"#)
+    precondition(missing.answer.isEmpty)
     let many: [CampaignChronicle.Session] = (1...100).reversed().map { n in
         let dialogue: [CampaignChronicle.Fragment] = [
             .init(speaker: "Gnom", text: n == 1 ? "I cannot let go of my broken spear." : "Filler \(n)"),
@@ -109,7 +122,7 @@ func testChronicle(in root: URL) async throws {
     do { _ = try await restricted.call("chronicle_search", arguments: ["terms": ["sword"]]); preconditionFailure("Replaced scope") }
     catch is CancellationError {}
     let archive = try ChronicleSearch(question: "Почему гном не взял меч?", sessions: many, scope: scope, check: {})
-    do { _ = try await archive.finish(#"{"status":"not_found","facts":[]}"#); preconditionFailure("No search") }
+    do { _ = try await archive.validate(#"{"status":"not_found","facts":[]}"#); preconditionFailure("No search") }
     catch CampaignChronicle.Failure.invalidAnswer {}
     let match = try await archive.call("chronicle_search", arguments: ["terms": ["меч", "SWORD"]])
     precondition(match.contains("Take the sword") && !match.contains("Filler") && !match.contains("spear"))
@@ -121,11 +134,11 @@ func testChronicle(in root: URL) async throws {
     precondition(stats.calls == 3 && stats.fragments == 4 && stats.bytes < 4000)
     for (name, args) in [("chronicle_read", ["ids": ["s4"]]), ("shell", ["command": ["ls"]])] {
         do { _ = try await archive.call(name, arguments: args); preconditionFailure("Unscoped tool") }
-        catch CampaignChronicle.Failure.invalidAnswer {}
+        catch CampaignChronicle.Failure.invalidTool {}
     }
     let broad = try await archive.call("chronicle_search", arguments: ["terms": ["Filler"]])
     precondition(broad.contains("nextOffset"))
-    do { _ = try await archive.finish(#"{"status":"not_found","facts":[]}"#); preconditionFailure("Incomplete search") }
+    do { _ = try await archive.validate(#"{"status":"not_found","facts":[]}"#); preconditionFailure("Incomplete search") }
     catch CampaignChronicle.Failure.limit {}
     for _ in 0..<4 { _ = try await archive.call("chronicle_search", arguments: ["terms": ["missing"]]) }
     do { _ = try await archive.call("chronicle_search", arguments: ["terms": ["missing"]]); preconditionFailure("Unbounded search") }
@@ -141,7 +154,7 @@ func testChronicle(in root: URL) async throws {
     precondition(conversation.begin(draft: "Ещё") == nil && conversation.cancel() == nil)
     precondition(conversation.messages[0].error != nil && conversation.messages[1].answer == result)
     let next = conversation.begin(draft: "", retry: first.exchange.id)!
-    conversation.finish(retry.id, result: .success(missing))
+    conversation.finish(retry.id, result: .success(missing.answer))
     precondition(conversation.active?.id == next.id)
     conversation.finish(next.id, result: .success(result))
     precondition(conversation.messages.map(\.id) == [first.exchange.id, second.exchange.id])
@@ -248,6 +261,15 @@ private func testChronicleProfiles() async throws {
     diagnostics.update(b, sessions: 999)
     precondition(diagnostics.last?.outcome == .missing && diagnostics.last?.duration != nil)
     precondition(diagnostics.last?.metrics.bytes == 1900 && diagnostics.last?.sessions == 100)
+    let outcomes: [(CampaignChronicle.Failure, ChronicleDiagnostics.Outcome)] = [
+        (.invalidAnswer, .invalidAnswer), (.invalidSource, .invalidSource), (.invalidTool, .invalidTool),
+        (.provider, .provider), (.agent, .agent)
+    ]
+    for (failure, outcome) in outcomes {
+        diagnostics.begin(b, kind: .chatgpt)
+        diagnostics.finish(b, result: .failure(failure))
+        precondition(diagnostics.last?.outcome == outcome)
+    }
     print("OK: отдельный профиль Летописца, проверка Codex и диагностика последней попытки")
 }
 
@@ -417,4 +439,122 @@ func testSessionAnalysis(in root: URL) async throws {
     precondition(finalSummary.summary == "Сессия завершена." && requestedSummary == 1
                  && finalSummary.classifications == completed.classifications)
     print("OK: ручной анализ — сохранение этапов, повтор только пропущенной реплики, смена модели и защита Markdown")
+}
+
+// Exercise the real stdio client without a network connection or an account.
+func simulateChronicleCodex() throws {
+    typealias Object = ChronicleSearch.Object
+    func receive() throws -> Object {
+        guard let line = readLine() else { throw CampaignChronicle.Failure.agent }
+        return try ChronicleSearch.object(line)
+    }
+    func send(_ value: Object) throws {
+        FileHandle.standardOutput.write(Data((try ChronicleSearch.json(value) + "\n").utf8))
+    }
+    func complete(_ text: String) throws {
+        try send(["method": "item/completed", "params": ["item": ["type": "agentMessage", "text": text]]])
+        try send(["method": "turn/completed", "params": ["turn": ["status": "completed"]]])
+    }
+    _ = try receive()
+    try send(["id": 1, "result": [:]])
+    _ = try receive()
+    let thread = try receive()["params"] as! Object
+    let mode = thread["model"] as! String
+    try send(["id": 2, "result": ["isolatedDynamicTools": true, "thread": ["ephemeral": true, "id": "test"] as Object] as Object])
+    _ = try receive()
+    if mode == "provider" {
+        try send(["method": "error", "params": ["willRetry": false]])
+        return
+    }
+    try send(["id": 20, "method": "item/tool/call", "params": [
+        "tool": "chronicle_search", "threadId": "test", "arguments": ["terms": ["вельмар"]]
+    ] as Object])
+    let result = try receive()["result"] as! Object
+    precondition(result["success"] as? Bool == true)
+    try complete(#"{"status":"found","facts":[{"text":"У ворот.","sources":["s1"]},{"text":"Передал письмо.","sources":["s2","s999"]}]}"#)
+    let retry = try receive()
+    let params = retry["params"] as! Object
+    let input = params["input"] as! [Object]
+    let text = input[0]["text"] as! String
+    precondition(retry["method"] as? String == "turn/start" && params["threadId"] as? String == "test")
+    precondition(text.contains("s1") && text.contains("s2") && !text.contains("s999") && text.contains("[2]"))
+    if mode == "repair" {
+        try complete(#"{"status":"found","facts":[{"text":"Передал письмо.","sources":["s2"]}]}"#)
+    } else {
+        try complete(#"{"status":"found","facts":[{"text":"Ошибка.","sources":["s3"]}]}"#)
+    }
+}
+
+private func testChronicleRepair(scope: CampaignChronicle.Scope, sessions: [CampaignChronicle.Session]) async throws {
+    func makeSearch() throws -> ChronicleSearch {
+        try ChronicleSearch(question: "Где Вельмар?", sessions: sessions, scope: scope, check: {})
+    }
+    for mode in ["repair", "partial", "provider"] {
+        let search = try makeSearch()
+        do {
+            let answer = try await CodexChronicle.execute(url: URL(fileURLWithPath: CommandLine.arguments[0]),
+                                                          model: mode, token: "dummy", search: search)
+            let metrics = await search.metrics
+            precondition(metrics.calls == 1 && metrics.correction == .invalidSource)
+            precondition(metrics.partial == (mode == "partial"))
+            precondition(answer.sources.map(\.id) == (mode == "repair" ? ["s1", "s2"] : ["s1"]))
+            precondition(answer.facts.map(\.text) == (mode == "repair" ? ["У ворот.", "Передал письмо."] : ["У ворот."]))
+        } catch CampaignChronicle.Failure.provider {
+            precondition(mode == "provider")
+        }
+    }
+
+    let mixed = #"{"status":"found","facts":[{"text":"У ворот.","sources":["s1"]},null,{"text":"Сомнительно.","sources":["s1","s3"]}]}"#
+    let search = try makeSearch()
+    var steps = 0
+    let answer = try await ChronicleAgent.runSteps(search: search) { _, payload in
+        steps += 1
+        switch steps {
+        case 1: return #"{"tool":"chronicle_search","arguments":{"terms":["вельмар"]}}"#
+        case 2: return mixed
+        case 3:
+            let request = try ChronicleSearch.object(payload)
+            precondition(request["remaining"] as? Int == 0 && payload.contains("previousAnswer"))
+            return "invalid"
+        default: preconditionFailure("Repeated repair")
+        }
+    }
+    precondition(steps == 3 && answer.facts.map(\.text) == ["У ворот."])
+    let frozen = try makeSearch()
+    _ = try await frozen.call("chronicle_search", arguments: ["terms": ["вельмар"]])
+    guard case .correct = try await frozen.review(mixed) else { preconditionFailure("Missing repair") }
+    do {
+        _ = try await frozen.call("chronicle_read", arguments: ["ids": ["s1"]])
+        preconditionFailure("Repeated search")
+    } catch CampaignChronicle.Failure.invalidTool {}
+    let kept = try await frozen.recover(CampaignChronicle.Failure.timeout)
+    precondition(kept == answer)
+    do {
+        _ = try await frozen.recover(CancellationError())
+        preconditionFailure("Ignored cancellation")
+    } catch is CancellationError {}
+    let order = try makeSearch()
+    _ = try await order.call("chronicle_search", arguments: ["terms": ["вельмар"]])
+    _ = try await order.review(#"{"status":"found","facts":[{"text":"У ворот.","sources":["s5"]},{"text":"Передал письмо.","sources":["s2"]}]}"#)
+    guard case .done(let ordered) = try await order.review(#"{"status":"found","facts":[{"text":"У ворот.","sources":["s1"]}]}"#)
+        else { preconditionFailure("Extra correction") }
+    precondition(ordered.sources.map(\.id) == ["s1", "s2"])
+    let tool = try makeSearch()
+    var attempts = 0
+    do {
+        _ = try await ChronicleAgent.runSteps(search: tool) { _, _ in
+            attempts += 1
+            return #"{"tool":"chronicle_read","arguments":{"ids":["s999"]}}"#
+        }
+        preconditionFailure("Unbounded tool recovery")
+    } catch CampaignChronicle.Failure.invalidTool { precondition(attempts == 2) }
+    let bad = try makeSearch()
+    _ = try await bad.call("chronicle_search", arguments: ["terms": ["вельмар"]])
+    let invented = #"{"status":"found","facts":[{"text":"Сомнительно.","sources":["s999"]}]}"#
+    _ = try await bad.review(invented)
+    do {
+        _ = try await bad.review(invented)
+        preconditionFailure("Accepted invented evidence")
+    } catch CampaignChronicle.Failure.invalidSource {}
+    print("OK: подсказки саммари, исправление ссылок в одном диалоге Codex, частичный ответ и отмена")
 }

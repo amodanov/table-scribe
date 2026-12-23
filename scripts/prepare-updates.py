@@ -37,7 +37,7 @@ def package(notes_path, key_file):
     public = run("swift", "-module-cache-path", module_cache, ROOT / "scripts/update-key.swift", key_file)
     if public != meta.get("SUPublicEDKey"):
         raise SystemExit("Закрытый ключ не соответствует открытому ключу в TableScribe.app.")
-    run("codesign", "--verify", "--deep", "--strict", app)
+    run("bash", ROOT / "scripts/sign-release.sh", "--verify", app)
 
     output = ROOT / "dist/updates"
     output.mkdir(exist_ok=True)

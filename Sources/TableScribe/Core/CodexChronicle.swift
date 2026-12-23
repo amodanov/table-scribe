@@ -98,18 +98,35 @@ enum CodexChronicle {
             var threadID: String?
             var final: String?
             var requests = 0
+            func startTurn(_ id: Int, thread: String, text: String) throws {
+                final = nil
+                try send(["id": id, "method": "turn/start", "params": [
+                    "threadId": thread, "outputSchema": outputSchema, "input": [["type": "text", "text": text]]
+                ] as Object])
+            }
             for try await line in output.fileHandleForReading.bytes.lines {
                 try Task.checkCancellation()
                 guard line.utf8.count < 2_000_000,
-                      let message = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? Object,
-                      message["error"] == nil else { throw Failure.agent }
+                      let message = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? Object else { throw Failure.agent }
+                if message["error"] != nil { throw threadID == nil ? Failure.agent : Failure.provider }
                 let params = message["params"] as? Object ?? [:]
                 if let method = message["method"] as? String {
                     if let id = message["id"] {
-                        guard let search, method == "item/tool/call", threadID != nil, params["threadId"] as? String == threadID,
-                              let tool = params["tool"] as? String, let args = params["arguments"] as? Object else { throw Failure.agent }
-                        let result = try await search.call(tool, arguments: args)
-                        try send(["id": id, "result": ["success": true, "contentItems": [["type": "inputText", "text": result]]] as Object])
+                        guard let search, method == "item/tool/call", let threadID,
+                              params["threadId"] as? String == threadID else { throw Failure.agent }
+                        let result: String
+                        let success: Bool
+                        do {
+                            guard let tool = params["tool"] as? String, let args = params["arguments"] as? Object else {
+                                throw Failure.invalidTool
+                            }
+                            result = try await search.call(tool, arguments: args)
+                            success = true
+                        } catch Failure.invalidTool {
+                            result = try await search.correctTool()
+                            success = false
+                        }
+                        try send(["id": id, "result": ["success": success, "contentItems": [["type": "inputText", "text": result]]] as Object])
                     } else if method == "item/completed", let item = params["item"] as? Object,
                               item["type"] as? String == "agentMessage" {
                         final = item["text"] as? String
@@ -117,12 +134,16 @@ enum CodexChronicle {
                         requests += 1
                         if requests > 12 { throw Failure.limit }
                     } else if method == "turn/completed" {
-                        guard let search, let turn = params["turn"] as? Object, turn["status"] as? String == "completed",
-                              let final else { throw Failure.invalidAnswer }
-                        try await search.verify()
-                        return try await search.finish(final)
+                        guard let search, let threadID, let turn = params["turn"] as? Object,
+                              turn["status"] as? String == "completed" else { throw Failure.provider }
+                        switch try await search.review(final ?? "") {
+                        case .done(let answer): return answer
+                        case .correct(let instruction):
+                            try await search.verify()
+                            try startTurn(4, thread: threadID, text: instruction)
+                        }
                     } else if method == "error", params["willRetry"] as? Bool != true {
-                        throw Failure.invalidAnswer
+                        throw Failure.provider
                     }
                 } else if let result = message["result"] as? Object {
                     switch message["id"] as? Int {
@@ -142,14 +163,12 @@ enum CodexChronicle {
                         guard let search else { return .init(facts: []) }
                         threadID = id
                         try await search.verify()
-                        try send(["id": 3, "method": "turn/start", "params": [
-                            "threadId": id, "outputSchema": outputSchema, "input": [["type": "text", "text": search.input]]
-                        ] as Object])
+                        try startTurn(3, thread: id, text: search.input)
                     default: break
                     }
                 }
             }
-            throw Failure.agent
+            throw threadID == nil ? Failure.agent : Failure.provider
         }, onCancel: { if child.isRunning { child.terminate() } })
     }
 }

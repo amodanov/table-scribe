@@ -3,6 +3,7 @@ import Foundation
 /// One question, one validated Markdown snapshot. The agent cannot name paths or campaigns.
 actor ChronicleSearch {
     typealias Failure = CampaignChronicle.Failure
+    typealias Answer = CampaignChronicle.Answer
     typealias Object = [String: Any]
     static let maxCalls = 10
     static let maxBytes = 48_000
@@ -20,10 +21,16 @@ actor ChronicleSearch {
 
     struct Metrics {
         var calls = 0, bytes = 0, fragments = 0
+        var correction: Failure?
+        var partial = false
     }
     private(set) var metrics = Metrics()
     private let sources: [CampaignChronicle.Source]
     private let normalized: [String]
+    private let summaries: [(number: Int, text: String)]
+    private var savedFacts: [CampaignChronicle.Fact] = []
+    private var rejectedPositions: [Int] = []
+    private(set) var requiresFinalAnswer = false
     private var seen = [String: Int]()
     private var searched = false
     private var pendingPages = Set<String>()
@@ -40,6 +47,11 @@ actor ChronicleSearch {
         let items = CampaignChronicle.sources(for: sessions, campaignID: scope.campaignID)
         guard !items.isEmpty else { throw Failure.invalidNote }
         sources = items
+        summaries = try sessions.compactMap { session in
+            try Task.checkCancellation()
+            guard !session.fragments.isEmpty, !session.summary.isEmpty else { return nil }
+            return (session.number, Self.fold(session.summary))
+        }
         normalized = try items.map {
             try Task.checkCancellation()
             return Self.fold(($0.speaker ?? "") + " " + $0.text)
@@ -94,41 +106,56 @@ actor ChronicleSearch {
         }.flatMap { buckets[$0.0] ?? [] }
     }
 
+    // Keep summary text local. A hint can narrow a follow-up search but never
+    // enters the dialogue index, the citation allowlist or the page count.
+    private func suggestions(terms: Set<String>, session: Int?) throws -> [Int] {
+        var scores: [Int: Int] = [:]
+        for summary in summaries where session == nil || session == summary.number {
+            try Task.checkCancellation()
+            let hits = terms.filter { summary.text.contains($0) }.count
+            if hits > 0 { scores[summary.number] = max(scores[summary.number] ?? 0, hits) }
+        }
+        return scores.sorted { ($0.value, $0.key) > ($1.value, $1.key) }.prefix(5).map(\.key)
+    }
+
     func call(_ name: String, arguments: Object) async throws -> String {
         try await verify()
+        guard !requiresFinalAnswer else { throw Failure.invalidTool }
         guard metrics.calls < Self.maxCalls else { throw Failure.limit }
         metrics.calls += 1
         await progress(metrics)
         var indices: [Int] = []
         var offset = 0
         var pageKey: String?
+        var hints: [Int] = []
         switch name {
         case "chronicle_search":
             guard let raw = arguments["terms"] as? [String], (1...12).contains(raw.count),
-                  Set(arguments.keys).isSubset(of: ["terms", "session", "offset"]) else { throw Failure.invalidAnswer }
+                  Set(arguments.keys).isSubset(of: ["terms", "session", "offset"]) else { throw Failure.invalidTool }
             let terms = Set(raw.map { Self.fold($0.trimmingCharacters(in: .whitespacesAndNewlines)) })
-            guard terms.allSatisfy({ (1...100).contains($0.count) }) else { throw Failure.invalidAnswer }
+            guard terms.allSatisfy({ (1...100).contains($0.count) }) else { throw Failure.invalidTool }
             let session = arguments["session"] as? Int
-            guard arguments["session"] == nil || session != nil else { throw Failure.invalidAnswer }
-            offset = arguments["offset"] as? Int ?? 0
-            guard (0...sources.count).contains(offset) else { throw Failure.invalidAnswer }
+            guard arguments["session"] == nil || session != nil else { throw Failure.invalidTool }
+            guard let start = (arguments["offset"] ?? 0) as? Int else { throw Failure.invalidTool }
+            offset = start
+            guard (0...sources.count).contains(offset) else { throw Failure.invalidTool }
             indices = try matches(terms: terms.sorted(), session: session)
             pageKey = try Self.json([session ?? -1, terms.sorted()] as [Any])
-            if offset == 0 { searched = true }
+            if offset == 0 { hints = try suggestions(terms: terms, session: session) }
         case "chronicle_read":
             guard let ids = arguments["ids"] as? [String], (1...3).contains(ids.count), arguments.count == 1 else {
-                throw Failure.invalidAnswer
+                throw Failure.invalidTool
             }
             var window = Set<Int>()
             for id in ids {
-                guard let center = seen[id] else { throw Failure.invalidAnswer }
+                guard let center = seen[id] else { throw Failure.invalidTool }
                 for i in max(0, center - 3)...min(sources.count - 1, center + 3)
                 where sources[i].session == sources[center].session && sources[i].date == sources[center].date {
                     window.insert(i)
                 }
             }
             indices = window.sorted()
-        default: throw Failure.invalidAnswer
+        default: throw Failure.invalidTool
         }
         var items: [Object] = []
         var used = 0
@@ -148,6 +175,8 @@ actor ChronicleSearch {
         if more && items.isEmpty { throw Failure.limit }
         var result: Object = ["sources": items, "total": indices.count]
         if let pageKey {
+            if offset == 0 { searched = true }
+            if !hints.isEmpty { result["suggestedSessions"] = hints }
             pendingPages.remove(pageKey + ":\(offset)")
             if more {
                 result["nextOffset"] = offset + items.count
@@ -163,30 +192,131 @@ actor ChronicleSearch {
         return text
     }
 
-    func finish(_ text: String) throws -> CampaignChronicle.Answer {
+    // Validate each fact atomically. A valid ID cannot vouch for a second,
+    // fabricated ID in the same fact.
+    struct Validation {
+        let answer: Answer
+        var issue: Failure?
+        var rejected: [Int] = []
+    }
+
+    func validate(_ text: String) throws -> Validation {
         let response = try Self.object(text)
         guard searched, let status = response["status"] as? String,
-              let rows = response["facts"] as? [Object] else { throw Failure.invalidAnswer }
+              let rows = response["facts"] as? [Any] else { throw Failure.invalidAnswer }
         if status == "incomplete" { throw Failure.limit }
         if status == "not_found", rows.isEmpty {
             guard pendingPages.isEmpty else { throw Failure.limit }
-            return .init(facts: [])
+            return Validation(answer: Answer(facts: []))
         }
         guard status == "found", !rows.isEmpty else { throw Failure.invalidAnswer }
         var facts: [CampaignChronicle.Fact] = []
-        for row in rows {
-            guard let fact = (row["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !fact.isEmpty, fact.range(of: #"(?i)https?://|\[s\d+\]"#, options: .regularExpression) == nil,
-                  let ids = row["sources"] as? [String], !ids.isEmpty else { throw Failure.invalidAnswer }
-            var evidence: [CampaignChronicle.Source] = []
-            for id in ids {
-                guard let i = seen[id] else { throw Failure.invalidAnswer }
-                if !evidence.contains(sources[i]) { evidence.append(sources[i]) }
+        var issue: Failure?
+        var rejected: [Int] = []
+        for (index, value) in rows.enumerated() {
+            guard let row = value as? Object,
+                  let fact = (row["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !fact.isEmpty, fact.range(of: #"(?i)https?://|\[s\d+\]"#, options: .regularExpression) == nil else {
+                rejected.append(index + 1)
+                if issue == nil { issue = .invalidAnswer }
+                continue
             }
-            if let i = facts.firstIndex(where: { $0.text.caseInsensitiveCompare(fact) == .orderedSame }) {
-                for source in evidence where !facts[i].sources.contains(source) { facts[i].sources.append(source) }
-            } else { facts.append(.init(text: fact, sources: evidence)) }
+            guard let ids = row["sources"] as? [String], !ids.isEmpty,
+                  ids.allSatisfy({ seen[$0] != nil }) else {
+                rejected.append(index + 1)
+                issue = .invalidSource
+                continue
+            }
+            var unique = Set<String>()
+            let evidence = ids.filter { unique.insert($0).inserted }.compactMap { seen[$0].map { sources[$0] } }
+            facts.append(.init(text: fact, sources: evidence))
         }
-        return .init(facts: facts)
+        if facts.isEmpty { throw issue ?? Failure.invalidAnswer }
+        return Validation(answer: merged(facts), issue: issue, rejected: rejected)
+    }
+
+    private func merged(_ rows: [CampaignChronicle.Fact]) -> Answer {
+        var facts: [CampaignChronicle.Fact] = []
+        for row in rows {
+            if let i = facts.firstIndex(where: { $0.text.caseInsensitiveCompare(row.text) == .orderedSame }) {
+                for source in row.sources where !facts[i].sources.contains(source) { facts[i].sources.append(source) }
+            } else { facts.append(row) }
+        }
+        return Answer(facts: facts)
+    }
+
+    enum Decision {
+        case done(Answer)
+        case correct(String)
+    }
+
+    // Both transports get the same one-shot repair policy. The allowlist is
+    // frozen for a final answer repair, even if the agent asks for more tools.
+    func review(_ text: String) async throws -> Decision {
+        try await verify()
+        let issue: Failure
+        do {
+            let result = try validate(text)
+            let incoming = result.answer.facts
+            if savedFacts.isEmpty {
+                savedFacts = incoming
+            } else {
+                // Put repaired facts back in event order when all gaps were filled.
+                if incoming.count == rejectedPositions.count {
+                    for (position, fact) in zip(rejectedPositions, incoming) {
+                        savedFacts.insert(fact, at: min(position - 1, savedFacts.count))
+                    }
+                } else {
+                    savedFacts.append(contentsOf: incoming)
+                }
+                savedFacts = merged(savedFacts).facts
+                if incoming.count < rejectedPositions.count { return .done(try await partial()) }
+            }
+            guard let failure = result.issue else {
+                return .done(Answer(facts: savedFacts))
+            }
+            rejectedPositions = result.rejected
+            issue = failure
+        } catch let error as Failure where error == .invalidSource || error == .invalidAnswer {
+            issue = error
+        }
+        if metrics.correction != nil {
+            guard !savedFacts.isEmpty else { throw issue }
+            return .done(try await partial())
+        }
+        metrics.correction = issue
+        requiresFinalAnswer = searched
+        await progress(metrics)
+        if !searched {
+            return .correct("Сначала выполни chronicle_search, затем верни ответ в заданном JSON.")
+        }
+        let ids = seen.keys.sorted().joined(separator: ", ")
+        let scope = rejectedPositions.isEmpty ? "Сформируй ответ заново." :
+            "Верни только исправления для фактов с номерами \(rejectedPositions) по порядку в предыдущем ответе, начиная с 1."
+        return .correct("""
+        Исправь ответ один раз, не вызывая инструменты. Используй только ранее полученные реплики.
+        Допустимые id источников: \(ids). Верни JSON по исходной схеме. Не придумывай ссылки.
+        \(scope) Если подтвердить их нельзя, верни not_found.
+        """)
+    }
+
+    func correctTool() async throws -> String {
+        try await verify()
+        guard metrics.correction == nil else { throw Failure.invalidTool }
+        metrics.correction = .invalidTool
+        await progress(metrics)
+        return "Проверь параметры инструмента. Для chronicle_read передай от одного до трёх уже полученных id. Не повторяй выполненный поиск."
+    }
+
+    private func partial() async throws -> Answer {
+        try await verify()
+        metrics.partial = true
+        await progress(metrics)
+        return Answer(facts: savedFacts)
+    }
+
+    func recover(_ error: Error) async throws -> Answer {
+        guard !(error is CancellationError), !savedFacts.isEmpty else { throw error }
+        return try await partial()
     }
 }

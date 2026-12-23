@@ -14,9 +14,9 @@ enum ChronicleAgent {
             try await check()
             return Answer(facts: [])
         }
+        let search = try ChronicleSearch(question: question, sessions: sessions, scope: scope, progress: progress, check: check)
         return try await withThrowingTaskGroup(of: Answer.self) { group in
             group.addTask {
-                let search = try ChronicleSearch(question: question, sessions: sessions, scope: scope, progress: progress, check: check)
                 try await search.verify()
                 if provider.kind == .chatgpt {
                     return try await CodexChronicle.run(search: search, provider: provider)
@@ -30,8 +30,13 @@ enum ChronicleAgent {
                 throw Failure.timeout
             }
             defer { group.cancelAll() }
-            guard let answer = try await group.next() else { throw CancellationError() }
-            return answer
+            do {
+                guard let answer = try await group.next() else { throw CancellationError() }
+                return answer
+            } catch {
+                group.cancelAll()
+                return try await search.recover(error)
+            }
         }
     }
 
@@ -44,26 +49,32 @@ enum ChronicleAgent {
         """ + (try ChronicleSearch.json(ChronicleSearch.tools))
         var history: [ChronicleSearch.Object] = []
         let request = try ChronicleSearch.object(search.input)
-        var corrected = false
-        for remaining in (0...maxSteps).reversed() {
+        var remaining = maxSteps
+        while true {
             try await search.verify()
             let payload = try ChronicleSearch.json(["request": request, "history": history, "remaining": remaining] as ChronicleSearch.Object)
             let response = try await generate(system, payload)
             try await search.verify()
-            do {
-                let value = try ChronicleSearch.object(response)
-                if let name = value["tool"] as? String, let args = value["arguments"] as? ChronicleSearch.Object {
-                    guard remaining > 0 else { throw Failure.limit }
+            if let value = try? ChronicleSearch.object(response), let name = value["tool"] as? String {
+                guard remaining > 0 else { throw Failure.limit }
+                remaining -= 1
+                do {
+                    guard let args = value["arguments"] as? ChronicleSearch.Object else { throw Failure.invalidTool }
                     let result = try await search.call(name, arguments: args)
                     history.append(["tool": name, "arguments": args, "result": try ChronicleSearch.object(result)])
-                } else {
-                    return try await search.finish(response)
+                } catch Failure.invalidTool {
+                    history.append(["error": try await search.correctTool()])
                 }
-            } catch Failure.invalidAnswer where !corrected && remaining > 0 {
-                history.append(["error": "Проверь формат JSON и id источников. Сначала выполни поиск."])
-                corrected = true
+            } else {
+                switch try await search.review(response) {
+                case .done(let answer): return answer
+                case .correct(let instruction):
+                    if await search.requiresFinalAnswer { remaining = 0 }
+                    var feedback: ChronicleSearch.Object = ["error": instruction]
+                    if let previous = try? ChronicleSearch.object(response) { feedback["previousAnswer"] = previous }
+                    history.append(feedback)
+                }
             }
         }
-        throw Failure.limit
     }
 }

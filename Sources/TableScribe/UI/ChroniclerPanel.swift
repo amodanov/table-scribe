@@ -674,32 +674,56 @@ struct ChroniclerPanel: View {
     }
 
     private var composer: some View {
-        HStack(alignment: .bottom, spacing: 6) {
-            TextField("Спросить по хронике…", text: $model.draft, axis: .vertical)
-                .font(.system(size: 14))
-                .textFieldStyle(.plain).lineLimit(1...4)
+        let editable = canAsk && !model.asking
+        let canSend = editable && model.draft.count <= 4000 &&
+            !model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let focused = editable && inputFocused
+        let outline = RoundedRectangle(cornerRadius: 16)
+        let placeholder = "Спросить по хронике…"
+
+        return HStack(alignment: .bottom, spacing: 8) {
+            TextField(placeholder, text: $model.draft, prompt: Text(placeholder).foregroundColor(.secondary), axis: .vertical)
+                .font(.system(size: 14.5))
+                .textFieldStyle(.plain)
+                .lineLimit(1...4)
+                .tint(accent)
                 .focused($inputFocused)
                 .onKeyPress(keys: [.return]) { press in
-                    if press.modifiers.contains(.shift) { return .ignored }
-                    if canAsk, !model.asking { model.send(connection: connection) }
+                    if press.modifiers.contains(.shift) {
+                        NSApp.sendAction(#selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)), to: nil, from: nil)
+                        return .handled
+                    }
+                    if canSend { model.send(connection: connection) }
                     return .handled
                 }
                 .padding(.vertical, 5)
-                .disabled(!canAsk || model.asking)
+                .frame(minHeight: 28)
+                .disabled(!editable)
             Button { model.send(connection: connection) } label: {
-                Image(systemName: "arrow.up").font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.white).frame(width: 28, height: 28)
-                    .background(Color(hex: 0x387457), in: RoundedRectangle(cornerRadius: 9))
+                Image(systemName: "arrow.up")
+                    .font(.system(size: 15, weight: .semibold))
+                    .frame(width: 28, height: 28)
             }
-            .buttonStyle(.plain)
-            .disabled(!canAsk || model.asking || model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.draft.count > 4000)
+            .buttonStyle(ChroniclerSendStyle(accent: accent))
+            .disabled(!canSend)
             .help("Отправить")
             .accessibilityLabel("Отправить")
         }
-        .padding(7)
-        .background(paper, in: RoundedRectangle(cornerRadius: 13))
-        .overlay { RoundedRectangle(cornerRadius: 13).strokeBorder(inputFocused ? Color.accentColor : Color.primary.opacity(0.18)) }
+        .padding(.leading, 12)
+        .padding([.vertical, .trailing], 8)
+        .background {
+            outline.fill(paper)
+                .onTapGesture { if editable { inputFocused = true } }
+        }
+        .overlay {
+            outline.strokeBorder(focused ? accent : Color.primary.opacity(0.32))
+                .background {
+                    if focused { outline.stroke(accent.opacity(0.18), lineWidth: 4) }
+                }
+                .allowsHitTesting(false)
+        }
         .padding(.horizontal, 13)
+        .padding(.top, 6)
         .padding(.bottom, 14)
     }
 
@@ -724,6 +748,23 @@ struct ChroniclerPanel: View {
         }
         .padding(20)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+private struct ChroniclerSendStyle: ButtonStyle {
+    let accent: Color
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.colorScheme) private var scheme
+    @State private var hovered = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        let ink = scheme == .dark ? Color(hex: 0x174d38) : Color.white
+        configuration.label
+            .foregroundStyle(enabled ? ink : Color.secondary)
+            .background(enabled ? accent : Color.primary.opacity(0.10), in: Circle())
+            .contentShape(Circle())
+            .opacity(enabled && configuration.isPressed ? 0.72 : enabled && hovered ? 0.88 : 1)
+            .onHover { hovered = $0 }
     }
 }
 
