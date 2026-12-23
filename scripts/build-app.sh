@@ -51,8 +51,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <string>AppIcon.icns</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
-    <key>CFBundleVersion</key><string>35</string>
-    <key>CFBundleShortVersionString</key><string>0.4.2</string>
+    <key>CFBundleVersion</key><string>36</string>
+    <key>CFBundleShortVersionString</key><string>0.4.3</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>TableScribe использует микрофон для записи голосового сэмпла в окне отладки.</string>
     <key>SUFeedURL</key>

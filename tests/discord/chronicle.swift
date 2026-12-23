@@ -75,6 +75,7 @@ func testChronicle(in root: URL) async throws {
         preconditionFailure("A session hint cannot verify a fact")
     } catch CampaignChronicle.Failure.invalidSource {}
     try await testChronicleRepair(scope: scope, sessions: sessions)
+    try await testChronicleLimit(scope: scope, sessions: sessions)
     _ = try await dialogue.call("chronicle_search", arguments: ["terms": ["письмо"]])
     let context = try await dialogue.call("chronicle_read", arguments: ["ids": ["s2"]])
     precondition(context.contains("северных") && !context.contains("мельницы"))
@@ -439,6 +440,65 @@ func testSessionAnalysis(in root: URL) async throws {
     precondition(finalSummary.summary == "Сессия завершена." && requestedSummary == 1
                  && finalSummary.classifications == completed.classifications)
     print("OK: ручной анализ — сохранение этапов, повтор только пропущенной реплики, смена модели и защита Markdown")
+}
+
+private func testChronicleLimit(scope: CampaignChronicle.Scope, sessions: [CampaignChronicle.Session]) async throws {
+    let scene = CampaignChronicle.Session(id: UUID(), number: 2, date: sessions[0].date,
+        summary: "Ice mephits circled the boulders.\nThe mephits attacked with frost to defend the ritual. PRIVATE_NAVIGATION",
+        file: sessions[0].file, fragments: [
+            .init(speaker: "GM", text: "Five mephits are circling."),
+            .init(speaker: "GM", text: "A frost spell."),
+            .init(speaker: "GM", text: "The method shouts about the ritual and casts a ray of frost.")
+        ])
+    let navigation = try ChronicleSearch(question: "Что было с мифитами на прошлой сессии?",
+                                         sessions: [scene], scope: scope, check: {})
+    let hits = try await navigation.call("chronicle_search", arguments: ["terms": ["mephit"], "session": 2])
+    let dialogue = try ChronicleSearch.object(hits)["sources"] as! [ChronicleSearch.Object]
+    precondition(dialogue.compactMap { $0["id"] as? String } == ["s1", "s3"])
+    precondition(!hits.contains("PRIVATE_NAVIGATION") && !hits.contains("boulders"))
+
+    func makeSearch() throws -> ChronicleSearch {
+        try ChronicleSearch(question: "Где Вельмар?", sessions: sessions, scope: scope, check: {})
+    }
+    let search = try makeSearch()
+    for remaining in (0..<ChronicleSearch.maxCalls).reversed() {
+        let page = try await search.call("chronicle_search", arguments: ["terms": ["вельмар"]])
+        let data = try ChronicleSearch.object(page)
+        precondition(data["remainingCalls"] as? Int == remaining)
+        precondition(data["finalAnswerRequired"] as? Bool == (remaining == 0))
+    }
+    do {
+        _ = try await search.call("chronicle_search", arguments: ["terms": ["новое"]])
+        preconditionFailure("Extra tool call")
+    } catch CampaignChronicle.Failure.limit {}
+    let answer = try await search.finishAtLimit { system, payload in
+        let data = try ChronicleSearch.object(payload)
+        let rows = data["sources"] as! [ChronicleSearch.Object]
+        precondition(rows.compactMap { $0["id"] as? String } == ["s1", "s2"])
+        precondition(!payload.contains("мельницы") && !payload.contains("новое событие"))
+        precondition(!system.contains("chronicle_search") && payload.contains("Где Вельмар?"))
+        return #"{"status":"found","facts":[{"text":"У ворот.","sources":["s1"]},{"text":"Ошибка.","sources":["s3"]}]}"#
+    }
+    let metrics = await search.metrics
+    precondition(metrics.calls == 10 && metrics.partial && answer.sources.map(\.id) == ["s1"])
+    let kept = try await search.finishAtLimit { _, _ in preconditionFailure("Repeated synthesis") }
+    precondition(kept == answer)
+    let incomplete = try makeSearch()
+    _ = try await incomplete.call("chronicle_search", arguments: ["terms": ["вельмар"]])
+    guard case .done(let partial) = try await incomplete.review(#"{"status":"incomplete","facts":[{"text":"У ворот.","sources":["s1"]}]}"#)
+        else { preconditionFailure("Dropped available evidence") }
+    precondition(partial == answer)
+    let unsupported = try makeSearch()
+    _ = try await unsupported.call("chronicle_search", arguments: ["terms": ["вельмар"]])
+    do {
+        _ = try await unsupported.finishAtLimit { _, _ in #"{"status":"not_found","facts":[]}"# }
+        preconditionFailure("Reported an incomplete search as absence")
+    } catch CampaignChronicle.Failure.limit {}
+    do {
+        _ = try await unsupported.finishAtLimit { _, _ in preconditionFailure("Unbounded retry") }
+        preconditionFailure("Unexpected second attempt")
+    } catch CampaignChronicle.Failure.limit {}
+    print("OK: ответ по найденным репликам после 10 вызовов, без повторного поиска и подмены ссылок")
 }
 
 // Exercise the real stdio client without a network connection or an account.

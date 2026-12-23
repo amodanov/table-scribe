@@ -8,7 +8,7 @@ actor ChronicleSearch {
     static let maxCalls = 10
     static let maxBytes = 48_000
     static let tools: [Object] = [
-        ["name": "chronicle_search", "description": "Find any of 1–12 literal substrings in dialogue and speaker names, best matches first. Omit session for all sessions. Continue via nextOffset.",
+        ["name": "chronicle_search", "description": "Find 1–12 literal substrings in dialogue and speaker names, plus related dialogue from the same scene. Omit session for all sessions. Continue via nextOffset.",
          "inputSchema": ["type": "object", "additionalProperties": false, "required": ["terms"], "properties": [
             "terms": ["type": "array", "items": ["type": "string"], "maxItems": 12, "minItems": 1] as Object,
             "session": ["type": "integer"], "offset": ["type": "integer"]
@@ -29,6 +29,7 @@ actor ChronicleSearch {
     private let normalized: [String]
     private let summaries: [(number: Int, text: String)]
     private var savedFacts: [CampaignChronicle.Fact] = []
+    private var requestedSynthesis = false
     private var rejectedPositions: [Int] = []
     private(set) var requiresFinalAnswer = false
     private var seen = [String: Int]()
@@ -101,9 +102,53 @@ actor ChronicleSearch {
         let scores = buckets.keys.map { mask in
             (mask, terms.indices.reduce(0.0) { $0 + (mask & (1 << $1) != 0 ? weights[$1] : 0) })
         }
-        return scores.sorted { a, b in
+        let direct = scores.sorted { a, b in
             a.1 == b.1 ? a.0 < b.0 : a.1 > b.1
         }.flatMap { buckets[$0.0] ?? [] }
+        guard let first = direct.first else { return [] }
+        let related = try sceneMatches(terms: terms, session: sources[first].session)
+        guard !related.isEmpty else { return direct }
+        var included = Set<Int>()
+        return (Array(direct.prefix(3)) + related + direct).filter { included.insert($0).inserted }
+    }
+
+    // Transcription can lose a name halfway through a scene. Use distinctive
+    // words occurring together in a matched summary line to locate actual dialogue.
+    // Only the dialogue can leave the search or receive a citation.
+    private func sceneMatches(terms: [String], session: Int) throws -> [Int] {
+        guard let summary = summaries.first(where: { $0.number == session }) else { return [] }
+        let keywords = terms.filter { $0.count >= 4 }
+        guard !keywords.isEmpty else { return [] }
+        func words(_ text: Substring) -> Set<String> {
+            Set(text.split { !$0.isLetter }.filter { $0.count >= 5 }.map(String.init))
+        }
+        let lines = summary.text.split(whereSeparator: \.isNewline).lazy
+            .filter { line in keywords.contains { line.contains($0) } }
+            .prefix(12).map { words($0.prefix(800)) }
+        let anchors = Array(lines)
+        guard !anchors.isEmpty else { return [] }
+        let vocabulary = Set(anchors.joined())
+        var frequency: [String: Int] = [:]
+        var candidates: [(index: Int, words: Set<String>)] = []
+        var count = 0
+        for i in sources.indices where sources[i].session == session {
+            try Task.checkCancellation()
+            count += 1
+            let overlap = words(Self.fold(sources[i].text)[...]).intersection(vocabulary)
+            for word in overlap { frequency[word, default: 0] += 1 }
+            if overlap.count >= 2 { candidates.append((i, overlap)) }
+        }
+        var scores: [Int: Double] = [:]
+        for anchor in anchors {
+            let rare = anchor.filter { frequency[$0, default: 0] <= max(2, count / 40) }
+            for candidate in candidates {
+                let hits = candidate.words.intersection(rare)
+                guard hits.count >= 2 else { continue }
+                let score = hits.sorted().reduce(0.0) { $0 + log(1 + Double(count) / Double(frequency[$1, default: 1])) }
+                scores[candidate.index] = max(scores[candidate.index, default: 0], score)
+            }
+        }
+        return scores.sorted { ($0.value, $0.key) > ($1.value, $1.key) }.prefix(4).map(\.key)
     }
 
     // Keep summary text local. A hint can narrow a follow-up search but never
@@ -118,7 +163,7 @@ actor ChronicleSearch {
         return scores.sorted { ($0.value, $0.key) > ($1.value, $1.key) }.prefix(5).map(\.key)
     }
 
-    func call(_ name: String, arguments: Object) async throws -> String {
+    func call(_ name: String, arguments: Object, remainingSteps: Int = maxCalls) async throws -> String {
         try await verify()
         guard !requiresFinalAnswer else { throw Failure.invalidTool }
         guard metrics.calls < Self.maxCalls else { throw Failure.limit }
@@ -159,7 +204,7 @@ actor ChronicleSearch {
         }
         var items: [Object] = []
         var used = 0
-        let capacity = min(14_000, Self.maxBytes - metrics.bytes) - 128
+        let capacity = min(14_000, Self.maxBytes - metrics.bytes) - 256
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         for i in indices.dropFirst(offset).prefix(name == "chronicle_search" ? 10 : 21) {
@@ -168,23 +213,30 @@ actor ChronicleSearch {
             used += item.count + 1
             if let row = try JSONSerialization.jsonObject(with: item) as? Object {
                 items.append(row)
-                seen[sources[i].id] = i
             }
         }
         let more = offset + items.count < indices.count
         if more && items.isEmpty { throw Failure.limit }
-        var result: Object = ["sources": items, "total": indices.count]
-        if let pageKey {
-            if offset == 0 { searched = true }
-            if !hints.isEmpty { result["suggestedSessions"] = hints }
-            pendingPages.remove(pageKey + ":\(offset)")
-            if more {
-                result["nextOffset"] = offset + items.count
-                pendingPages.insert(pageKey + ":\(offset + items.count)")
-            }
-        } else if more { result["truncated"] = true }
+        let remaining = min(remainingSteps, Self.maxCalls - metrics.calls)
+        let finish = remaining == 0 || Self.maxBytes - metrics.bytes - used < 2_000
+        var result: Object = ["sources": items, "total": indices.count,
+                              "remainingCalls": remaining, "finalAnswerRequired": finish]
+        if !hints.isEmpty { result["suggestedSessions"] = hints }
+        if more && !finish {
+            if pageKey != nil { result["nextOffset"] = offset + items.count }
+            else { result["truncated"] = true }
+        }
         let text = try Self.json(result)
         guard metrics.bytes + text.utf8.count <= Self.maxBytes else { throw Failure.limit }
+        // Only a delivered page may authorize citations or enter the final answer.
+        for i in indices.dropFirst(offset).prefix(items.count) { seen[sources[i].id] = i }
+        if let pageKey {
+            if offset == 0 { searched = true }
+            pendingPages.remove(pageKey + ":\(offset)")
+            if more {
+                pendingPages.insert(pageKey + ":\(offset + items.count)")
+            }
+        }
         metrics.bytes += text.utf8.count
         metrics.fragments = seen.count
         await progress(metrics)
@@ -204,12 +256,12 @@ actor ChronicleSearch {
         let response = try Self.object(text)
         guard searched, let status = response["status"] as? String,
               let rows = response["facts"] as? [Any] else { throw Failure.invalidAnswer }
-        if status == "incomplete" { throw Failure.limit }
+        if status == "incomplete", rows.isEmpty { throw Failure.limit }
         if status == "not_found", rows.isEmpty {
             guard pendingPages.isEmpty else { throw Failure.limit }
             return Validation(answer: Answer(facts: []))
         }
-        guard status == "found", !rows.isEmpty else { throw Failure.invalidAnswer }
+        guard status == "found" || status == "incomplete", !rows.isEmpty else { throw Failure.invalidAnswer }
         var facts: [CampaignChronicle.Fact] = []
         var issue: Failure?
         var rejected: [Int] = []
@@ -232,7 +284,7 @@ actor ChronicleSearch {
             facts.append(.init(text: fact, sources: evidence))
         }
         if facts.isEmpty { throw issue ?? Failure.invalidAnswer }
-        return Validation(answer: merged(facts), issue: issue, rejected: rejected)
+        return Validation(answer: merged(facts), issue: status == "incomplete" ? .limit : issue, rejected: rejected)
     }
 
     private func merged(_ rows: [CampaignChronicle.Fact]) -> Answer {
@@ -275,6 +327,7 @@ actor ChronicleSearch {
             guard let failure = result.issue else {
                 return .done(Answer(facts: savedFacts))
             }
+            if failure == .limit { return .done(try await partial()) }
             rejectedPositions = result.rejected
             issue = failure
         } catch let error as Failure where error == .invalidSource || error == .invalidAnswer {
@@ -306,6 +359,38 @@ actor ChronicleSearch {
         metrics.correction = .invalidTool
         await progress(metrics)
         return "Проверь параметры инструмента. Для chronicle_read передай от одного до трёх уже полученных id. Не повторяй выполненный поиск."
+    }
+
+    // A model that requested another page at the limit has not necessarily
+    // written any facts. Reserve one tool-free answer from the same provider.
+    func finishAtLimit(generate: (String, String) async throws -> String) async throws -> Answer {
+        try await verify()
+        if !savedFacts.isEmpty { return try await partial() }
+        guard searched, !seen.isEmpty, !requestedSynthesis else { throw Failure.limit }
+        requestedSynthesis = true
+        requiresFinalAnswer = true
+        let rows: [Object] = seen.values.sorted().map { index in
+            let source = sources[index]
+            var row: Object = ["id": source.id, "session": source.session, "text": source.text,
+                               "date": source.date.ISO8601Format()]
+            if let speaker = source.speaker { row["speaker"] = speaker }
+            return row
+        }
+        var payload = try Self.object(input)
+        payload["sources"] = rows
+        let system = CampaignChronicle.answerRules + """
+
+        Поиск завершён. Ты получил все отобранные реплики по порядку. Инструментов нет.
+        Ответь по ним сейчас, даже если можно подтвердить только часть событий. Укажи только факты с точными id.
+        """
+        let text = try await generate(system, Self.json(payload))
+        try await verify()
+        let result = try validate(text)
+        // An interrupted search cannot establish absence from the campaign.
+        guard !result.answer.isEmpty else { throw Failure.limit }
+        savedFacts = result.answer.facts
+        if result.issue != nil { return try await partial() }
+        return result.answer
     }
 
     private func partial() async throws -> Answer {

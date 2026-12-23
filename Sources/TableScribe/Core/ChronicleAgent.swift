@@ -18,11 +18,21 @@ enum ChronicleAgent {
         return try await withThrowingTaskGroup(of: Answer.self) { group in
             group.addTask {
                 try await search.verify()
-                if provider.kind == .chatgpt {
-                    return try await CodexChronicle.run(search: search, provider: provider)
-                }
-                return try await runSteps(search: search) { system, input in
-                    try await AIClient.chronicleStep(provider: provider, system: system, text: input)
+                do {
+                    if provider.kind == .chatgpt {
+                        return try await CodexChronicle.run(search: search, provider: provider)
+                    }
+                    return try await runSteps(search: search) { system, input in
+                        try await AIClient.chronicleStep(provider: provider, system: system, text: input)
+                    }
+                } catch Failure.limit {
+                    return try await search.finishAtLimit { system, input in
+                        if provider.kind == .chatgpt {
+                            return try await ChatGPTProvider.shared.generate(accountID: provider.providerID,
+                                                                             model: provider.model, system: system, text: input)
+                        }
+                        return try await AIClient.chronicleStep(provider: provider, system: system, text: input)
+                    }
                 }
             }
             group.addTask {
@@ -60,7 +70,7 @@ enum ChronicleAgent {
                 remaining -= 1
                 do {
                     guard let args = value["arguments"] as? ChronicleSearch.Object else { throw Failure.invalidTool }
-                    let result = try await search.call(name, arguments: args)
+                    let result = try await search.call(name, arguments: args, remainingSteps: remaining)
                     history.append(["tool": name, "arguments": args, "result": try ChronicleSearch.object(result)])
                 } catch Failure.invalidTool {
                     history.append(["error": try await search.correctTool()])
