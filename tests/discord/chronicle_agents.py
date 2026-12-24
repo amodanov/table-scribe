@@ -8,6 +8,8 @@ import tempfile
 from threading import Thread
 
 answer = json.dumps({"status": "found", "facts": [{"text": "Предложили меч.", "sources": ["s2"]}]})
+reference = {"session": "s1", "startLine": 2, "endLine": 2, "quote": "Take the sword"}
+native_answer = json.dumps({"status": "found", "facts": [{"text": "Предложили меч.", "sources": [reference]}]})
 arguments = {"terms": ["sword", "меч"]}
 calls = []
 
@@ -33,16 +35,26 @@ class Model(BaseHTTPRequestHandler):
             return
 
         assert not data["store"] and data["text"]["format"]["type"] == "json_schema"
-        assert {tool["name"] for tool in data["tools"]} == {"chronicle_search", "chronicle_read"}
+        tools = {tool.get("name") for tool in data["tools"]}
+        assert not tools.intersection({"chronicle_search", "chronicle_read", "web_search"})
+        assert not any(tool["type"].startswith("web_search") for tool in data["tools"])
 
         def event(name, **fields):
             self.wfile.write(("event: " + name + "\ndata: " + json.dumps(dict(type=name, **fields)) + "\n\n").encode())
 
         event("response.created", response={"id": "r1"})
         if found:
-            item = dict(type="message", id="msg_a", role="assistant", content=[dict(type="output_text", text=answer)])
+            item = dict(type="message", id="msg_a", role="assistant", content=[dict(type="output_text", text=native_answer)])
         else:
-            item = dict(type="function_call", name="chronicle_search", arguments=json.dumps(arguments), call_id="c1", id="fc_a")
+            command = """sqlite3 -readonly campaign.sqlite "SELECT session_id,position,text FROM dialogue_fts WHERE dialogue_fts MATCH 'sword'" """
+            if "exec_command" in tools:
+                name, args = "exec_command", {"cmd": command}
+            elif "shell_command" in tools:
+                name, args = "shell_command", {"command": command}
+            else:
+                assert "shell" in tools, tools
+                name, args = "shell", {"command": ["/bin/sh", "-c", command]}
+            item = dict(type="function_call", name=name, arguments=json.dumps(args), call_id="c1", id="fc_a")
         event("response.output_item.added", item=item, output_index=0)
         event("response.output_item.done", item=item, output_index=0)
         event("response.completed", response=dict(id="r1", status="completed", output=[item],

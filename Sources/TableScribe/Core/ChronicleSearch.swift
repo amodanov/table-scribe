@@ -23,6 +23,8 @@ actor ChronicleSearch {
         var calls = 0, bytes = 0, fragments = 0
         var correction: Failure?
         var partial = false
+        var tokens: Int?
+        var index: ChronicleIndex.Stats?
     }
     private(set) var metrics = Metrics()
     private let sources: [CampaignChronicle.Source]
@@ -36,15 +38,30 @@ actor ChronicleSearch {
     private var searched = false
     private var pendingPages = Set<String>()
     nonisolated let input: String
+    nonisolated let archive: CodexArchive?
     private let progress: @MainActor (Metrics) -> Void
     private let check: @MainActor () throws -> Void
 
     init(question: String, sessions: [CampaignChronicle.Session], scope: CampaignChronicle.Scope,
+         nativeFiles: Bool = false, history: [HistoryEntry] = [],
          progress: @escaping @MainActor (Metrics) -> Void = { _ in },
          check: @escaping @MainActor () throws -> Void) throws {
         self.progress = progress
         self.check = check
         guard let latest = sessions.first else { throw Failure.invalidNote }
+        let request: Object = ["question": question, "latestSession": latest.number, "sessions": sessions.count]
+        if nativeFiles {
+            let data = try CodexArchive(sessions: sessions, scope: scope, history: history)
+            guard let latestID = data.latestID else { throw Failure.invalidNote }
+            archive = data
+            input = try Self.json(request.merging(["latestID": latestID]) { _, new in new })
+            sources = []
+            normalized = []
+            summaries = []
+            return
+        }
+        archive = nil
+        input = try Self.json(request)
         let items = CampaignChronicle.sources(for: sessions, campaignID: scope.campaignID)
         guard !items.isEmpty else { throw Failure.invalidNote }
         sources = items
@@ -57,7 +74,6 @@ actor ChronicleSearch {
             try Task.checkCancellation()
             return Self.fold(($0.speaker ?? "") + " " + $0.text)
         }
-        input = try Self.json(["question": question, "latestSession": latest.number, "sessions": sessions.count])
     }
 
     private static func fold(_ value: String) -> String {
@@ -163,9 +179,28 @@ actor ChronicleSearch {
         return scores.sorted { ($0.value, $0.key) > ($1.value, $1.key) }.prefix(5).map(\.key)
     }
 
+    func recordIndex(_ stats: ChronicleIndex.Stats) async {
+        metrics.index = stats
+        await progress(metrics)
+    }
+
+    func recordCommand(outputBytes: Int, succeeded: Bool) async throws {
+        try await verify()
+        metrics.calls += 1
+        metrics.bytes += outputBytes
+        if succeeded { searched = true }
+        await progress(metrics)
+    }
+
+    func recordUsage(_ tokens: Int) async throws {
+        metrics.tokens = tokens
+        await progress(metrics)
+        guard tokens <= CodexChronicle.maxTokens else { throw Failure.limit }
+    }
+
     func call(_ name: String, arguments: Object, remainingSteps: Int = maxCalls) async throws -> String {
         try await verify()
-        guard !requiresFinalAnswer else { throw Failure.invalidTool }
+        guard archive == nil, !requiresFinalAnswer else { throw Failure.invalidTool }
         guard metrics.calls < Self.maxCalls else { throw Failure.limit }
         metrics.calls += 1
         await progress(metrics)
@@ -273,14 +308,24 @@ actor ChronicleSearch {
                 if issue == nil { issue = .invalidAnswer }
                 continue
             }
-            guard let ids = row["sources"] as? [String], !ids.isEmpty,
-                  ids.allSatisfy({ seen[$0] != nil }) else {
-                rejected.append(index + 1)
-                issue = .invalidSource
-                continue
+            let evidence: [CampaignChronicle.Source]
+            if let archive {
+                guard let resolved = archive.evidence(row["sources"]) else {
+                    rejected.append(index + 1)
+                    issue = .invalidSource
+                    continue
+                }
+                evidence = resolved
+            } else {
+                guard let ids = row["sources"] as? [String], !ids.isEmpty,
+                      ids.allSatisfy({ seen[$0] != nil }) else {
+                    rejected.append(index + 1)
+                    issue = .invalidSource
+                    continue
+                }
+                var unique = Set<String>()
+                evidence = ids.filter { unique.insert($0).inserted }.compactMap { seen[$0].map { sources[$0] } }
             }
-            var unique = Set<String>()
-            let evidence = ids.filter { unique.insert($0).inserted }.compactMap { seen[$0].map { sources[$0] } }
             facts.append(.init(text: fact, sources: evidence))
         }
         if facts.isEmpty { throw issue ?? Failure.invalidAnswer }
@@ -302,8 +347,8 @@ actor ChronicleSearch {
         case correct(String)
     }
 
-    // Both transports get the same one-shot repair policy. The allowlist is
-    // frozen for a final answer repair, even if the agent asks for more tools.
+    // Both transports get one correction. Codex may reread its immutable
+    // archive, while the other providers keep their existing source IDs.
     func review(_ text: String) async throws -> Decision {
         try await verify()
         let issue: Failure
@@ -340,12 +385,18 @@ actor ChronicleSearch {
         metrics.correction = issue
         requiresFinalAnswer = searched
         await progress(metrics)
+        let scope = rejectedPositions.isEmpty ? "Сформируй ответ заново." :
+            "Верни только исправления для фактов с номерами \(rejectedPositions) по порядку в предыдущем ответе, начиная с 1."
+        if archive != nil {
+            return .correct("""
+            Перепроверь через sqlite3 строки dialogue. Проверь session_id и диапазон position от 1.
+            quote должен дословно совпадать с частью одной реплики, без перевода и префикса. \(scope)
+            """)
+        }
         if !searched {
             return .correct("Сначала выполни chronicle_search, затем верни ответ в заданном JSON.")
         }
         let ids = seen.keys.sorted().joined(separator: ", ")
-        let scope = rejectedPositions.isEmpty ? "Сформируй ответ заново." :
-            "Верни только исправления для фактов с номерами \(rejectedPositions) по порядку в предыдущем ответе, начиная с 1."
         return .correct("""
         Исправь ответ один раз, не вызывая инструменты. Используй только ранее полученные реплики.
         Допустимые id источников: \(ids). Верни JSON по исходной схеме. Не придумывай ссылки.

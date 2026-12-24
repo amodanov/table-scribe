@@ -10,6 +10,9 @@ final class DebugChronicleView: NSStackView {
     private let calls = value()
     private let fragments = value()
     private let volume = value()
+    private let indexDetail = SettingsText.rowSubtitle("Для профиля ChatGPT")
+    private lazy var rebuild = SettingsText.secondaryButton("Перестроить индекс", target: self, action: #selector(rebuildIndex))
+    private let tokens = value()
     private let sources = value()
     private var updates: AnyCancellable?
     private var timer: AnyCancellable?
@@ -33,17 +36,47 @@ final class DebugChronicleView: NSStackView {
         addArrangedFullWidth(SettingsSection(title: "Последний запрос", card: request))
         let search = SettingsCard()
         search.addRow(SettingsRow(title: "Сессий в хронике", trailing: [sessions]))
-        search.addRow(SettingsRow(title: "Вызовы инструментов", subtitle: "Локальный поиск и чтение соседних реплик.",
+        search.addRow(SettingsRow(title: "Вызовы инструментов",
                                   trailing: [calls]))
+        search.addRow(SettingsRow(title: "Индекс SQLite", subtitleView: indexDetail, trailing: [rebuild]))
         search.addRow(SettingsRow(title: "Уникальных фрагментов", trailing: [fragments]))
-        search.addRow(SettingsRow(title: "Объём результатов поиска", subtitle: "До отправки модели, без повторов истории запросов.",
+        search.addRow(SettingsRow(title: "Объём результатов поиска",
                                   trailing: [volume]))
+        search.addRow(SettingsRow(title: "Токенов Codex", trailing: [tokens]))
         search.addRow(SettingsRow(title: "Источников в ответе", trailing: [sources]))
         addArrangedFullWidth(SettingsSection(title: "Объём поиска", card: search))
         updates = diagnostics.$last.sink { [weak self] in self?.displaySnapshot($0) }
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    @objc private func rebuildIndex() {
+        let catalog = CampaignCatalog.load()
+        let settings = SettingsStore.loadSaved()
+        guard let scope = try? CampaignChronicle.Scope(campaign: catalog.selected, catalog: catalog,
+                                                        archive: settings?.historyArchiveFolder) else {
+            indexDetail.stringValue = "Выберите кампанию и папку архива"
+            return
+        }
+        let history = HistoryStore.shared.entries
+        rebuild.isEnabled = false
+        indexDetail.stringValue = "Индексирую…"
+        Task {
+            defer { rebuild.isEnabled = true }
+            do {
+                let stats = try await Task.detached(priority: .utility) {
+                    let sessions = try CampaignChronicle.load(scope)
+                    let archive = try CodexArchive(sessions: sessions, scope: scope, history: history)
+                    return try await ChronicleIndex.shared.prepare(archive, rebuild: true)
+                }.value
+                showIndex(stats)
+            } catch { indexDetail.stringValue = "Не удалось перестроить индекс" }
+        }
+    }
+
+    private func showIndex(_ stats: ChronicleIndex.Stats) {
+        indexDetail.stringValue = "Реплик \(stats.rows) · пропущено \(stats.skipped) · \(stats.milliseconds) мс"
+    }
 
     private func decimal(_ value: Double) -> String {
         String(format: "%.1f", locale: Locale(identifier: "ru_RU"), value)
@@ -67,11 +100,13 @@ final class DebugChronicleView: NSStackView {
         case .openai: connection.stringValue = "OpenAI-совместимый"
         case .anthropic: connection.stringValue = "Anthropic-совместимый"
         }
-        let maximum = snapshot.kind == .chatgpt ? ChronicleSearch.maxCalls : ChronicleAgent.maxSteps
         sessions.stringValue = snapshot.sessions.map(String.init) ?? "—"
-        calls.stringValue = "\(snapshot.metrics.calls) из \(maximum)"
-        fragments.stringValue = String(snapshot.metrics.fragments)
+        let native = snapshot.kind == .chatgpt
+        if let stats = snapshot.metrics.index, rebuild.isEnabled { showIndex(stats) }
+        calls.stringValue = native ? String(snapshot.metrics.calls) : "\(snapshot.metrics.calls) из \(ChronicleAgent.maxSteps)"
+        fragments.stringValue = native ? "—" : String(snapshot.metrics.fragments)
         volume.stringValue = snapshot.outcome == .searching ? "—" : decimal(Double(snapshot.metrics.bytes) / 1000) + " КБ"
+        tokens.stringValue = snapshot.metrics.tokens.map(String.init) ?? "—"
         sources.stringValue = snapshot.sources.map(String.init) ?? "—"
         elapsed.stringValue = decimal(snapshot.elapsed) + " с"
         state.textColor = .systemOrange

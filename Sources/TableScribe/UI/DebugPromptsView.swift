@@ -46,12 +46,13 @@ final class DebugPromptsView: NSView {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    func refreshDictionary() {
-        let index = prompts.count - 1
-        let value = SpeechVocabulary.prompt(SettingsStore.load().speechVocabulary)
-        guard value != prompts[index].text else { return }
-        prompts[index].text = value
-        if selection == index { selectPrompt(index) }
+    func refreshSettings() {
+        let settings = SettingsStore.load()
+        let previous = prompts[selection].text
+        let dictionary = prompts.count - 1
+        prompts[dictionary].text = SpeechVocabulary.prompt(settings.speechVocabulary)
+        prompts[dictionary - 1].text = settings.chronicleProvider?.kind == .chatgpt ? CodexArchive.prompt : CampaignChronicle.prompt
+        if previous != prompts[selection].text { selectPrompt(selection) }
     }
 
     override func viewDidChangeEffectiveAppearance() {

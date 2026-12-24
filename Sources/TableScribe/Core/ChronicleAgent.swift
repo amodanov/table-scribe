@@ -7,30 +7,28 @@ enum ChronicleAgent {
     static let maxSteps = 6
 
     static func answer(question: String, scope: CampaignChronicle.Scope, sessions: [CampaignChronicle.Session],
-                       provider: AIProvider, progress: @escaping @MainActor (ChronicleSearch.Metrics) -> Void = { _ in },
+                       provider: AIProvider, history: [HistoryEntry] = [],
+                       progress: @escaping @MainActor (ChronicleSearch.Metrics) -> Void = { _ in },
                        check: @escaping @MainActor () throws -> Void) async throws -> Answer {
         // A valid archive can contain only summaries, with no dialogue to cite.
         if !sessions.isEmpty && sessions.allSatisfy({ $0.fragments.isEmpty }) {
             try await check()
             return Answer(facts: [])
         }
-        let search = try ChronicleSearch(question: question, sessions: sessions, scope: scope, progress: progress, check: check)
+        let search = try ChronicleSearch(question: question, sessions: sessions, scope: scope,
+                                         nativeFiles: provider.kind == .chatgpt, history: history, progress: progress, check: check)
         return try await withThrowingTaskGroup(of: Answer.self) { group in
             group.addTask {
                 try await search.verify()
+                if provider.kind == .chatgpt {
+                    return try await CodexChronicle.run(search: search, provider: provider)
+                }
                 do {
-                    if provider.kind == .chatgpt {
-                        return try await CodexChronicle.run(search: search, provider: provider)
-                    }
                     return try await runSteps(search: search) { system, input in
                         try await AIClient.chronicleStep(provider: provider, system: system, text: input)
                     }
                 } catch Failure.limit {
                     return try await search.finishAtLimit { system, input in
-                        if provider.kind == .chatgpt {
-                            return try await ChatGPTProvider.shared.generate(accountID: provider.providerID,
-                                                                             model: provider.model, system: system, text: input)
-                        }
                         return try await AIClient.chronicleStep(provider: provider, system: system, text: input)
                     }
                 }

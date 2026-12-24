@@ -5,7 +5,7 @@ import Darwin
 enum CampaignChronicle {
     enum Failure: LocalizedError {
         case noCampaign, noArchive, ambiguous, invalidNote, invalidAnswer, replaced, limit, agent, timeout
-        case invalidSource, invalidTool, provider
+        case invalidSource, invalidTool, provider, noOriginals
         var errorDescription: String? {
             switch self {
             case .noCampaign: return "Выберите кампанию."
@@ -16,8 +16,9 @@ enum CampaignChronicle {
             case .invalidSource: return "Не удалось подтвердить ответ по источникам. Попробуйте ещё раз."
             case .invalidTool: return "Модель передала неверные параметры поиска. Попробуйте ещё раз."
             case .provider: return "Не удалось получить ответ от ИИ. Попробуйте ещё раз."
-            case .limit: return "Поиск достиг лимита. По просмотренным репликам ответ подтвердить не удалось."
+            case .limit: return "Не удалось завершить поиск. Уточните вопрос или период."
             case .timeout: return "Поиск занял слишком много времени. Попробуйте ещё раз."
+            case .noOriginals: return "В этой кампании не сохранились оригиналы реплик."
             case .agent: return "Не удалось запустить изолированный поиск. Проверьте установку и версию Codex."
             case .replaced: return "Файл не найден или был изменён."
             }

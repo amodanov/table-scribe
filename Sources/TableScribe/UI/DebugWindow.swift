@@ -110,7 +110,7 @@ final class DebugWindow: NSWindowController, NSWindowDelegate {
         case "prompts":
             title.stringValue = "Промпты"
             subtitle.stringValue = "Инструкции, которые TableScribe передаёт моделям. Только для чтения."
-            prompts.refreshDictionary()
+            prompts.refreshSettings()
         default:
             title.stringValue = "Записи сессий"
             subtitle.stringValue = "Выберите запись, чтобы посмотреть результат или запустить повторный анализ."

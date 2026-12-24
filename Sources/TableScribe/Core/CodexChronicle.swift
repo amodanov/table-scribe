@@ -7,13 +7,25 @@ enum CodexChronicle {
     typealias Object = ChronicleSearch.Object
     typealias Failure = CampaignChronicle.Failure
 
+    // Check cumulative model usage, not the number of notifications or commands.
+    static let maxTokens = 256_000
+    private static let rgDirectory = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/codex-path"
+
+    private static let citationSchema: Object = [
+        "type": "object", "additionalProperties": false,
+        "required": ["session", "startLine", "endLine", "quote"],
+        "properties": [
+            "session": ["type": "string"], "startLine": ["type": "integer"],
+            "endLine": ["type": "integer"], "quote": ["type": "string"]
+        ]
+    ]
     private static let outputSchema: Object = [
         "type": "object", "additionalProperties": false, "required": ["status", "facts"],
         "properties": [
             "status": ["type": "string", "enum": ["found", "not_found", "incomplete"]] as Object,
             "facts": ["type": "array", "items": [
                 "type": "object", "additionalProperties": false, "required": ["text", "sources"],
-                "properties": ["text": ["type": "string"], "sources": ["type": "array", "items": ["type": "string"]] as Object]
+                "properties": ["text": ["type": "string"], "sources": ["type": "array", "items": citationSchema] as Object]
             ] as Object] as Object
         ]
     ]
@@ -30,6 +42,18 @@ enum CodexChronicle {
         return url
     }
 
+    // Test the effective policy before writing any campaign data. Check actual
+    // file access, since a plain read-only sandbox can read unrelated folders.
+    private static let sandboxCheck = """
+    set -e
+    test -z "${TABLESCRIBE_ACCESS_TOKEN:-}"
+    rg -q ready .probe
+    sqlite3 :memory: "CREATE VIRTUAL TABLE check_fts USING fts5(text)"
+    if cat ../outside >/dev/null 2>&1; then exit 2; fi
+    if ( : > .probe-write ) 2>/dev/null; then exit 3; fi
+    printf verified
+    """
+
     // Check isolation without sending credentials, a question or any part of the archive.
     static func probe(model: String) async throws {
         try await withThrowingTaskGroup(of: Void.self) { group in
@@ -37,7 +61,7 @@ enum CodexChronicle {
                 _ = try await execute(url: executable(), model: model, token: "probe", search: nil)
             }
             group.addTask {
-                try await Task.sleep(for: .seconds(12))
+                try await Task.sleep(for: .seconds(20))
                 throw Failure.agent
             }
             defer { group.cancelAll() }
@@ -54,11 +78,46 @@ enum CodexChronicle {
     static func execute(url: URL, model: String, token: String, search: ChronicleSearch?,
                         endpoint: String = "https://api.openai.com/v1") async throws -> CampaignChronicle.Answer {
         let files = FileManager.default
-        let home = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try files.createDirectory(at: home, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        defer { try? files.removeItem(at: home) }
+        let root = files.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try files.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? files.removeItem(at: root) }
+        let home = root.appendingPathComponent("home", isDirectory: true)
+        let workspace = root.appendingPathComponent("campaign", isDirectory: true)
+        try files.createDirectory(at: home, withIntermediateDirectories: false)
+        try files.createDirectory(at: workspace, withIntermediateDirectories: false)
+        let marker = workspace.appendingPathComponent(".probe")
+        try Data("ready".utf8).write(to: marker)
+        try Data("private".utf8).write(to: root.appendingPathComponent("outside"))
+        let path = rgDirectory + ":/usr/bin:/bin"
         let config = """
         model_provider = "tablescribe"
+        approval_policy = "never"
+        default_permissions = "chronicle"
+        web_search = "disabled"
+        allow_login_shell = false
+        project_doc_max_bytes = 0
+
+        [permissions.chronicle.filesystem]
+        ":minimal" = "read"
+        ":workspace_roots" = "read"
+        "\(rgDirectory)" = "read"
+        [permissions.chronicle.network]
+        enabled = false
+
+        [shell_environment_policy]
+        inherit = "none"
+        [shell_environment_policy.set]
+        PATH = "\(path)"
+        [features]
+        apps = false
+        plugins = false
+        computer_use = false
+        image_generation = false
+        view_image = false
+        shell_snapshot = false
+        [agents]
+        enabled = false
+
         [model_providers.tablescribe]
         name = "TableScribe"
         base_url = "\(endpoint)"
@@ -70,9 +129,9 @@ enum CodexChronicle {
         let child = Process()
         child.executableURL = url
         child.arguments = ["app-server", "--listen", "stdio://"]
-        child.environment = ["PATH": "/usr/bin:/bin", "HOME": home.path, "CODEX_HOME": home.path,
+        child.environment = ["PATH": path, "HOME": home.path, "CODEX_HOME": home.path,
                              "TMPDIR": home.path, "TABLESCRIBE_ACCESS_TOKEN": token]
-        child.currentDirectoryURL = home
+        child.currentDirectoryURL = workspace
         let input = Pipe(), output = Pipe()
         child.standardInput = input
         child.standardOutput = output
@@ -90,14 +149,13 @@ enum CodexChronicle {
             data.append(10)
             try input.fileHandleForWriting.write(contentsOf: data)
         }
-        let tools = ChronicleSearch.tools.map { $0.merging(["type": "function", "deferLoading": false]) { old, _ in old } }
         return try await withTaskCancellationHandler(operation: {
             try send(["id": 1, "method": "initialize", "params": [
                 "clientInfo": ["name": "tablescribe", "version": "1"], "capabilities": ["experimentalApi": true]
             ] as Object])
             var threadID: String?
             var final: String?
-            var requests = 0
+            var verified = false
             func startTurn(_ id: Int, thread: String, text: String) throws {
                 final = nil
                 try send(["id": id, "method": "turn/start", "params": [
@@ -108,33 +166,28 @@ enum CodexChronicle {
                 try Task.checkCancellation()
                 guard line.utf8.count < 2_000_000,
                       let message = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? Object else { throw Failure.agent }
-                if message["error"] != nil { throw threadID == nil ? Failure.agent : Failure.provider }
+                if message["error"] != nil { throw verified ? Failure.provider : Failure.agent }
                 let params = message["params"] as? Object ?? [:]
                 if let method = message["method"] as? String {
-                    if let id = message["id"] {
-                        guard let search, method == "item/tool/call", let threadID,
-                              params["threadId"] as? String == threadID else { throw Failure.agent }
-                        let result: String
-                        let success: Bool
-                        do {
-                            guard let tool = params["tool"] as? String, let args = params["arguments"] as? Object else {
-                                throw Failure.invalidTool
-                            }
-                            result = try await search.call(tool, arguments: args)
-                            success = true
-                        } catch Failure.invalidTool {
-                            result = try await search.correctTool()
-                            success = false
+                    // No dynamic tools, external approvals or permission upgrades.
+                    guard message["id"] == nil else { throw Failure.agent }
+                    if let id = params["threadId"] as? String, let threadID, id != threadID { throw Failure.agent }
+                    if method == "item/completed", let item = params["item"] as? Object {
+                        guard verified, let search else { throw Failure.agent }
+                        switch item["type"] as? String {
+                        case "commandExecution":
+                            let bytes = (item["aggregatedOutput"] as? String)?.utf8.count ?? 0
+                            let success = item["status"] as? String == "completed" && item["exitCode"] as? Int == 0
+                            try await search.recordCommand(outputBytes: bytes, succeeded: success)
+                        case "agentMessage": final = item["text"] as? String
+                        default: break
                         }
-                        try send(["id": id, "result": ["success": success, "contentItems": [["type": "inputText", "text": result]]] as Object])
-                    } else if method == "item/completed", let item = params["item"] as? Object,
-                              item["type"] as? String == "agentMessage" {
-                        final = item["text"] as? String
-                    } else if method == "thread/tokenUsage/updated" {
-                        requests += 1
-                        if requests > 12 { throw Failure.limit }
+                    } else if method == "thread/tokenUsage/updated", let search,
+                              let usage = params["tokenUsage"] as? Object, let total = usage["total"] as? Object,
+                              let tokens = total["totalTokens"] as? Int {
+                        try await search.recordUsage(tokens)
                     } else if method == "turn/completed" {
-                        guard let search, let threadID, let turn = params["turn"] as? Object,
+                        guard verified, let search, let threadID, let turn = params["turn"] as? Object,
                               turn["status"] as? String == "completed" else { throw Failure.provider }
                         switch try await search.review(final ?? "") {
                         case .done(let answer): return answer
@@ -150,20 +203,38 @@ enum CodexChronicle {
                     case 1:
                         try send(["method": "initialized"])
                         try send(["id": 2, "method": "thread/start", "params": [
-                            "ephemeral": true, "isolatedDynamicTools": true, "environments": [],
-                            "baseInstructions": CampaignChronicle.prompt, "model": model,
-                            "developerInstructions": "Используй только два инструмента хроники. Заверши поиск в пределах 10 вызовов.",
-                            "dynamicTools": tools
+                            "ephemeral": true, "approvalPolicy": "never", "permissions": "chronicle",
+                            "cwd": workspace.path, "runtimeWorkspaceRoots": [workspace.path],
+                            "model": model, "baseInstructions": CodexArchive.prompt
                         ] as Object])
                     case 2:
-                        // Older Codex versions may ignore unknown options. Fail closed before sending the question.
-                        guard result["isolatedDynamicTools"] as? Bool == true,
+                        guard threadID == nil, result["approvalPolicy"] as? String == "never",
+                              result["cwd"] as? String == workspace.path,
+                              result["runtimeWorkspaceRoots"] as? [String] == [workspace.path],
+                              let profile = result["activePermissionProfile"] as? Object,
+                              profile["id"] as? String == "chronicle",
+                              let sandbox = result["sandbox"] as? Object,
+                              sandbox["type"] as? String == "readOnly", sandbox["networkAccess"] as? Bool == false,
                               let thread = result["thread"] as? Object, thread["ephemeral"] as? Bool == true,
                               let id = thread["id"] as? String else { throw Failure.agent }
-                        guard let search else { return .init(facts: []) }
                         threadID = id
+                        try send(["id": 5, "method": "command/exec", "params": [
+                            "cwd": workspace.path, "permissionProfile": "chronicle", "timeoutMs": 5000,
+                            "command": ["/bin/sh", "-c", sandboxCheck]
+                        ] as Object])
+                    case 5:
+                        guard !verified, let threadID, result["exitCode"] as? Int == 0,
+                              result["stdout"] as? String == "verified" else { throw Failure.agent }
+                        verified = true
+                        guard let search else { return .init(facts: []) }
+                        guard let archive = search.archive else { throw Failure.agent }
                         try await search.verify()
-                        try startTurn(3, thread: id, text: search.input)
+                        try files.removeItem(at: marker)
+                        let stats = try await ChronicleIndex.shared.prepare(archive, workspace: workspace)
+                        await search.recordIndex(stats)
+                        guard stats.rows > 0 else { throw Failure.noOriginals }
+                        try await search.verify()
+                        try startTurn(3, thread: threadID, text: search.input)
                     default: break
                     }
                 }

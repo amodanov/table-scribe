@@ -65,6 +65,7 @@ enum SessionAnalysis {
             let body: String
             let text: String
             let parts: [Content.Part]?
+            let hasOriginal: Bool
         }
         let prefix: String
         let summary: String?
@@ -90,29 +91,7 @@ enum SessionAnalysis {
                 let body = Self.trim(buffer.joined(separator: "\n"))
                 buffer.removeAll()
                 guard !body.isEmpty else { return }
-                let originalMarker = "\n\n**Оригинал**\n\n"
-                let blocks = body.components(separatedBy: originalMarker)
-                let classified = blocks[0].components(separatedBy: "\n\n")
-                var parts: [Content.Part] = []
-                var marked = false
-                for block in classified where !block.isEmpty {
-                    var kind: Content.Part.Kind = .unclassified
-                    var text = block
-                    for candidate in [Content.Part.Kind.action, .dialogue, .outOfCharacter] {
-                        let label = "**\(candidate.title):** "
-                        if text.hasPrefix(label) { kind = candidate; text = String(text.dropFirst(label.count)); marked = true; break }
-                    }
-                    parts.append(.init(kind: kind, text: Self.unescape(text)))
-                }
-                let text: String
-                if blocks.count == 2 {
-                    text = Self.unescape(blocks[1].components(separatedBy: "\n").map {
-                        $0.hasPrefix("> ") ? String($0.dropFirst(2)) : $0
-                    }.joined(separator: "\n"))
-                } else if marked { text = parts.map(\.text).joined(separator: " ") }
-                else { text = Self.unescape(body) }
-                result.append(.init(heading: heading, body: body, text: text,
-                                    parts: marked ? parts : nil))
+                result.append(Self.parseTurn(body, heading: heading))
             }
             for line in lines[(start + 1)..<end] {
                 if line.hasPrefix("### ") { flush(); heading = line }
@@ -123,9 +102,35 @@ enum SessionAnalysis {
             turns = result
         }
 
+        static func parseTurn(_ body: String, heading: String? = nil) -> Turn {
+            let originalMarker = "\n\n**Оригинал**\n\n"
+            let blocks = body.components(separatedBy: originalMarker)
+            let classified = blocks[0].components(separatedBy: "\n\n")
+            var parts: [Content.Part] = []
+            var marked = false
+            for block in classified where !block.isEmpty {
+                var kind: Content.Part.Kind = .unclassified
+                var text = block
+                for candidate in [Content.Part.Kind.action, .dialogue, .outOfCharacter] {
+                    let label = "**\(candidate.title):** "
+                    if text.hasPrefix(label) { kind = candidate; text = String(text.dropFirst(label.count)); marked = true; break }
+                }
+                parts.append(.init(kind: kind, text: Self.unescape(text)))
+            }
+            let text: String
+            if blocks.count == 2 {
+                text = Self.unescape(blocks[1].components(separatedBy: "\n").map {
+                    $0.hasPrefix("> ") ? String($0.dropFirst(2)) : $0
+                }.joined(separator: "\n"))
+            } else if marked { text = parts.map(\.text).joined(separator: " ") }
+            else { text = Self.unescape(body) }
+            return Turn(heading: heading, body: body, text: text, parts: marked ? parts : nil, hasOriginal: blocks.count == 2)
+        }
+
         static func trim(_ text: String) -> String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
         static func unescape(_ text: String) -> String {
-            text.replacingOccurrences(of: #"\\([\\`*_{}\[\]<>#|~=^$%&+().-])"#, with: "$1", options: .regularExpression)
+            guard text.contains("\\") else { return text }
+            return text.replacingOccurrences(of: #"\\([\\`*_{}\[\]<>#|~=^$%&+().-])"#, with: "$1", options: .regularExpression)
         }
 
         func entry(_ session: CampaignChronicle.Session, scope: CampaignChronicle.Scope) -> HistoryEntry {

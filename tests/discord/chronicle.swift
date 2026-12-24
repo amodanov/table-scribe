@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 
 func testChronicle(in root: URL) async throws {
     try await testChronicleProfiles()
@@ -74,6 +75,7 @@ func testChronicle(in root: URL) async throws {
         _ = try await dialogue.validate(#"{"status":"found","facts":[{"text":"Мельница","sources":["s1"]}]}"#)
         preconditionFailure("A session hint cannot verify a fact")
     } catch CampaignChronicle.Failure.invalidSource {}
+    try await testChronicleIndex(scope, sessions: sessions, root: root)
     try await testChronicleRepair(scope: scope, sessions: sessions)
     try await testChronicleLimit(scope: scope, sessions: sessions)
     _ = try await dialogue.call("chronicle_search", arguments: ["terms": ["письмо"]])
@@ -163,10 +165,10 @@ func testChronicle(in root: URL) async throws {
 
     if ProcessInfo.processInfo.environment["TABLESCRIBE_CODEX_MOCK"] == "1" {
         try await CodexChronicle.probe(model: "gpt-5.4")
-        let local = try ChronicleSearch(question: "Меч?", sessions: many, scope: scope, check: {})
+        let local = try ChronicleSearch(question: "Меч?", sessions: many, scope: scope, nativeFiles: true, check: {})
         let answer = try await CodexChronicle.execute(url: CodexChronicle.executable(), model: "gpt-5.4", token: "dummy",
                                                        search: local, endpoint: "http://127.0.0.1:60177/v1")
-        precondition(answer.sources.first?.id == "s2")
+        precondition(answer.sources.first?.id == "s1:2-2")
     }
     if ProcessInfo.processInfo.environment["TABLESCRIBE_OPENCODE_MOCK"] == "1" {
         defer { OpenCodeProvider.stop() }
@@ -501,6 +503,77 @@ private func testChronicleLimit(scope: CampaignChronicle.Scope, sessions: [Campa
     print("OK: ответ по найденным репликам после 10 вызовов, без повторного поиска и подмены ссылок")
 }
 
+private func testChronicleIndex(_ scope: CampaignChronicle.Scope, sessions: [CampaignChronicle.Session], root: URL) async throws {
+    let dir = root.appendingPathComponent("fts")
+    let index = ChronicleIndex(directory: dir)
+    let file = dir.appendingPathComponent(scope.campaignID.uuidString + ".sqlite")
+    let sample = sessions[0]
+    func archive(_ fragments: [String], history: [HistoryEntry] = []) throws -> CodexArchive {
+        let session = CampaignChronicle.Session(id: sample.id, number: sample.number, date: sample.date, summary: "OnlySummary",
+                                               file: sample.file, fragments: fragments.map { .init(speaker: "GM", text: $0) })
+        return try CodexArchive(sessions: [session], scope: scope, history: history)
+    }
+    func entry(_ words: String, _ offset: Double, name: String? = nil, campaign: UUID? = nil) -> HistoryEntry {
+        HistoryEntry(id: UUID(), date: sample.date.addingTimeInterval(offset), text: words, raw: nil, model: nil,
+                     speakerTurns: [.init(profileID: nil, text: words)], partyName: name ?? scope.name, campaignID: campaign)
+    }
+    let blocks = ["**Действие персонажа:** Rolls.\n\n**Речь персонажа:** Now!",
+                  "**Внеигровое общение:** Hello.", "**Речь персонажа:** Mephit!\n\n**Оригинал**\n\n> mephit"]
+    let history = [entry("mephit", 2), entry("hello", 1), entry("rolls now", 0)]
+    let clean = try archive(blocks, history: history)
+    precondition(clean.documents["s2"]?.lines.map(\.text) == ["rolls now", "hello", "mephit"])
+    for mismatch in [entry("changed", 1), entry("hello", 1, name: "Other"), entry("hello", 1, campaign: UUID())] {
+        let dropped = try archive(blocks, history: [history[0], mismatch, history[2]])
+        precondition(dropped.documents["s2"]?.missing == 2 && dropped.documents["s2"]?.lines.first?.text == "mephit")
+    }
+    var stats = try await index.prepare(clean)
+    precondition(stats.rows == 3 && stats.skipped == 0 && stats.changed == 1)
+    let found = try queryIndex(file.path, "SELECT position FROM dialogue_fts WHERE dialogue_fts MATCH 'mephit* OR OnlySummary'")
+    precondition(found == "3")
+    let old = try Data(contentsOf: file)
+    stats = try await index.prepare(clean)
+    let current = try Data(contentsOf: file)
+    precondition(stats.changed == 0 && old == current)
+    let copy = dir.appendingPathComponent("workspace")
+    try FileManager.default.createDirectory(at: copy, withIntermediateDirectories: false)
+    let complete = try CodexArchive(sessions: sessions, scope: scope)
+    stats = try await index.prepare(complete, workspace: copy)
+    precondition(stats.changed == 2)
+    let stale = try queryIndex(file.path, "SELECT count(*) FROM dialogue_fts WHERE dialogue_fts MATCH 'mephit'")
+    precondition(stale == "0")
+    let reduced = try CodexArchive(sessions: [sample], scope: scope)
+    stats = try await index.prepare(reduced)
+    let deleted = try queryIndex(file.path, "SELECT count(*) FROM dialogue_fts WHERE dialogue_fts MATCH 'вельмар'")
+    let snapshot = try queryIndex(copy.appendingPathComponent(ChronicleIndex.filename).path,
+                                  "SELECT count(*) FROM dialogue_fts WHERE dialogue_fts MATCH 'вельмар'")
+    precondition(stats.changed == 1 && deleted == "0" && snapshot == "2")
+    try Data("invalid".utf8).write(to: file)
+    stats = try await index.prepare(reduced)
+    precondition(stats.changed == 1 && stats.rows == 1)
+    stats = try await index.prepare(reduced, rebuild: true)
+    precondition(stats.changed == 1 && stats.rows == 1)
+    let empty = try CodexArchive(sessions: [], scope: scope)
+    stats = try await index.prepare(empty)
+    let remaining = try queryIndex(file.path, "SELECT count(*) FROM sessions")
+    precondition(stats.rows == 0 && remaining == "0")
+    print("OK: SQLite FTS5 — оригиналы, объединённые сессии, правки, удаление, изоляция снимка и восстановление")
+}
+
+private func queryIndex(_ path: String, _ sql: String) throws -> String {
+    var db: OpaquePointer?, stmt: OpaquePointer?
+    defer { sqlite3_finalize(stmt); sqlite3_close(db) }
+    guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK,
+          sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw CampaignChronicle.Failure.invalidNote }
+    var rows: [String] = []
+    var code = sqlite3_step(stmt)
+    while code == SQLITE_ROW {
+        rows.append(String(cString: sqlite3_column_text(stmt, 0)))
+        code = sqlite3_step(stmt)
+    }
+    guard code == SQLITE_DONE else { throw CampaignChronicle.Failure.invalidNote }
+    return rows.joined(separator: "\n")
+}
+
 // Exercise the real stdio client without a network connection or an account.
 func simulateChronicleCodex() throws {
     typealias Object = ChronicleSearch.Object
@@ -520,45 +593,93 @@ func simulateChronicleCodex() throws {
     _ = try receive()
     let thread = try receive()["params"] as! Object
     let mode = thread["model"] as! String
-    try send(["id": 2, "result": ["isolatedDynamicTools": true, "thread": ["ephemeral": true, "id": "test"] as Object] as Object])
-    _ = try receive()
+    let cwd = thread["cwd"] as! String
+    precondition(thread["permissions"] as? String == "chronicle" && thread["approvalPolicy"] as? String == "never")
+    precondition(thread["dynamicTools"] == nil && thread["isolatedDynamicTools"] == nil)
+    precondition(thread["runtimeWorkspaceRoots"] as? [String] == [cwd])
+    try send(["id": 2, "result": [
+        "thread": ["ephemeral": true, "id": "test"] as Object,
+        "cwd": cwd, "runtimeWorkspaceRoots": [cwd], "approvalPolicy": "never",
+        "activePermissionProfile": ["id": mode == "unsafe" ? ":read-only" : "chronicle"],
+        "sandbox": ["type": "readOnly", "networkAccess": false] as Object
+    ] as Object])
+    if mode == "unsafe" { return }
+    let probe = try receive()
+    precondition(probe["method"] as? String == "command/exec")
+    precondition(!FileManager.default.fileExists(atPath: ChronicleIndex.filename))
+    try send(["id": 5, "result": ["exitCode": mode == "unrestricted" ? 3 : 0, "stdout": "verified"] as Object])
+    if mode == "unrestricted" { return }
+    let turn = try receive()
+    precondition(turn["method"] as? String == "turn/start")
+    let path = ChronicleIndex.filename
+    let contents = try queryIndex(path, "SELECT text FROM dialogue_fts WHERE dialogue_fts MATCH 'вельмар' ORDER BY position")
+    precondition(contents.contains("Вельмар у северных ворот.") && !contents.contains("мельницы"))
+    let summary = try queryIndex(path, "SELECT summary FROM sessions WHERE id='s1'")
+    precondition(summary.contains("мельницы"))
+    let entries = try FileManager.default.contentsOfDirectory(atPath: ".")
+    precondition(entries == [path])
     if mode == "provider" {
         try send(["method": "error", "params": ["willRetry": false]])
         return
     }
-    try send(["id": 20, "method": "item/tool/call", "params": [
-        "tool": "chronicle_search", "threadId": "test", "arguments": ["terms": ["вельмар"]]
-    ] as Object])
-    let result = try receive()["result"] as! Object
-    precondition(result["success"] as? Bool == true)
-    try complete(#"{"status":"found","facts":[{"text":"У ворот.","sources":["s1"]},{"text":"Передал письмо.","sources":["s2","s999"]}]}"#)
+    for i in 1...14 {
+        try send(["method": "item/completed", "params": ["threadId": "test", "item": [
+            "type": "commandExecution", "status": "completed", "exitCode": 0, "aggregatedOutput": contents
+        ] as Object] as Object])
+        try send(["method": "thread/tokenUsage/updated", "params": ["tokenUsage": ["total": ["totalTokens": i * 100]]]])
+    }
+    try complete(#"{"status":"found","facts":[{"text":"У ворот.","sources":[{"session":"s1","startLine":1,"endLine":1,"quote":"северных ворот"}]},{"text":"Передал письмо.","sources":[{"session":"session-1/summary.md","startLine":1,"endLine":1,"quote":"мельницы"}]}]}"#)
     let retry = try receive()
     let params = retry["params"] as! Object
     let input = params["input"] as! [Object]
     let text = input[0]["text"] as! String
     precondition(retry["method"] as? String == "turn/start" && params["threadId"] as? String == "test")
-    precondition(text.contains("s1") && text.contains("s2") && !text.contains("s999") && text.contains("[2]"))
+    precondition(text.contains("session_id") && text.contains("[2]"))
     if mode == "repair" {
-        try complete(#"{"status":"found","facts":[{"text":"Передал письмо.","sources":["s2"]}]}"#)
+        try complete(#"{"status":"found","facts":[{"text":"Передал письмо.","sources":[{"session":"s1","startLine":2,"endLine":2,"quote":"передал письмо"}]}]}"#)
     } else {
-        try complete(#"{"status":"found","facts":[{"text":"Ошибка.","sources":["s3"]}]}"#)
+        try complete(#"{"status":"found","facts":[{"text":"Ошибка.","sources":[{"session":"s1","startLine":2,"endLine":2,"quote":"не было письма"}]}]}"#)
     }
 }
 
 private func testChronicleRepair(scope: CampaignChronicle.Scope, sessions: [CampaignChronicle.Session]) async throws {
+    let archive = try CodexArchive(sessions: sessions, scope: scope)
+    let ref: ChronicleSearch.Object = ["session": "s1", "startLine": 1, "endLine": 2, "quote": "передал письмо"]
+    let sources = archive.evidence([ref, ref])
+    precondition(sources?.count == 1 && sources?.first?.campaignID == scope.campaignID)
+    precondition(sources?.first?.text == "Гейммастер · Вельмар у северных ворот.\nИгрок · Вельмар передал письмо.")
+    let invalid: [ChronicleSearch.Object] = [
+        ["session": "../s1"], ["session": "/s1"], ["session": "session-1/summary.md"],
+        ["session": "s2", "endLine": 1], ["startLine": 0], ["endLine": 3], ["startLine": 2, "endLine": 1],
+        ["startLine": true], ["endLine": 1], ["quote": " "], ["quote": "у мельницы"]
+    ]
+    for fields in invalid {
+        precondition(archive.evidence([ref, ref.merging(fields) { _, new in new }]) == nil)
+    }
+    let limited = try ChronicleSearch(question: "Где Вельмар?", sessions: sessions, scope: scope, nativeFiles: true, check: {})
+    try await limited.recordUsage(CodexChronicle.maxTokens)
+    do {
+        try await limited.recordUsage(CodexChronicle.maxTokens + 1)
+        preconditionFailure("Unbounded token usage")
+    } catch CampaignChronicle.Failure.limit {}
+
     func makeSearch() throws -> ChronicleSearch {
         try ChronicleSearch(question: "Где Вельмар?", sessions: sessions, scope: scope, check: {})
     }
-    for mode in ["repair", "partial", "provider"] {
-        let search = try makeSearch()
+    for mode in ["repair", "partial", "provider", "unsafe", "unrestricted"] {
+        let search = try ChronicleSearch(question: "Где Вельмар?", sessions: sessions, scope: scope,
+                                         nativeFiles: true, check: {})
         do {
             let answer = try await CodexChronicle.execute(url: URL(fileURLWithPath: CommandLine.arguments[0]),
                                                           model: mode, token: "dummy", search: search)
             let metrics = await search.metrics
-            precondition(metrics.calls == 1 && metrics.correction == .invalidSource)
+            precondition(metrics.calls == 14 && metrics.tokens == 1400 && metrics.correction == .invalidSource)
             precondition(metrics.partial == (mode == "partial"))
-            precondition(answer.sources.map(\.id) == (mode == "repair" ? ["s1", "s2"] : ["s1"]))
+            precondition(answer.sources.map(\.text) == (mode == "repair"
+                ? ["Вельмар у северных ворот.", "Вельмар передал письмо."] : ["Вельмар у северных ворот."]))
             precondition(answer.facts.map(\.text) == (mode == "repair" ? ["У ворот.", "Передал письмо."] : ["У ворот."]))
+        } catch CampaignChronicle.Failure.agent {
+            precondition(mode == "unsafe" || mode == "unrestricted")
         } catch CampaignChronicle.Failure.provider {
             precondition(mode == "provider")
         }

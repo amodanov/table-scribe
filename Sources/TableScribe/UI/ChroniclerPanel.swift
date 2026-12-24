@@ -23,7 +23,10 @@ final class ChroniclerState: ObservableObject {
     @Published var search = ""
     @Published var collapsed = false
     @Published var tab: Tab? {
-        didSet { if tab != .chronicler { dismissSource() } }
+        didSet {
+            if tab != .chronicler { dismissSource() }
+            else if oldValue != tab, !refreshingArchive { prepareIndex() }
+        }
     }
     @Published private(set) var sourceBrowser = ChronicleSourceBrowser()
     @Published private var conversation = ChronicleConversation()
@@ -33,6 +36,7 @@ final class ChroniclerState: ObservableObject {
     @Published var fileError: String?
     @Published private(set) var revision = UUID()
     private var archiveTask: Task<Void, Never>?
+    private var indexTask: Task<Void, Never>?
     private var questionTask: Task<Void, Never>?
 
     var latest: CampaignChronicle.Session? { sessions.first }
@@ -78,6 +82,7 @@ final class ChroniclerState: ObservableObject {
                 SessionAnalysisCoordinator.shared.clearSettled(settled)
                 self.refreshingArchive = false
                 self.phase = .loaded
+                if self.tab == .chronicler || self.indexTask != nil { self.prepareIndex() }
             } catch {
                 guard let self, !Task.isCancelled, self.scope == next else { return }
                 self.cancelQuestion()
@@ -88,7 +93,28 @@ final class ChroniclerState: ObservableObject {
         }
     }
 
+    private func prepareIndex() {
+        indexTask?.cancel()
+        guard let scope, phase == .loaded, SettingsStore.loadSaved()?.chronicleProvider?.kind == .chatgpt else { return }
+        let history = HistoryStore.shared.entries
+        indexTask = Task.detached(priority: .utility) { [sessions] in
+            do {
+                let start = ProcessInfo.processInfo.systemUptime
+                let archive = try CodexArchive(sessions: sessions, scope: scope, history: history)
+                let stats = try await ChronicleIndex.shared.prepare(archive)
+                let duration = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
+                Log.write("chronicle index: rows=\(stats.rows) skipped=\(stats.skipped) changed=\(stats.changed) ms=\(duration)")
+            } catch is CancellationError {
+            } catch {
+                // A question checks its own snapshot again before launching the model.
+                Log.write("chronicle index: preparation failed")
+            }
+        }
+    }
+
     private func reset() {
+        indexTask?.cancel()
+        indexTask = nil
         archiveTask?.cancel()
         cancelQuestion()
         conversation = ChronicleConversation()
@@ -154,6 +180,7 @@ final class ChroniclerState: ObservableObject {
                 try check()
                 let answer = try await ChronicleAgent.answer(question: attempt.exchange.question, scope: scope,
                                                               sessions: loaded, provider: provider,
+                                                              history: provider.kind == .chatgpt ? HistoryStore.shared.entries : [],
                                                               progress: { ChronicleDiagnostics.shared.update(id, metrics: $0) },
                                                               check: check)
                 try check()
