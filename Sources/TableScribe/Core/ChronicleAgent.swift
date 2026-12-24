@@ -7,7 +7,8 @@ enum ChronicleAgent {
     static let maxSteps = 6
 
     static func answer(question: String, scope: CampaignChronicle.Scope, sessions: [CampaignChronicle.Session],
-                       provider: AIProvider, history: [HistoryEntry] = [],
+                       provider: AIProvider, snapshot: ChronicleIndex.Snapshot? = nil,
+                       dialogue: CodexChronicle.Dialogue = .init(), effort: String? = nil,
                        progress: @escaping @MainActor (ChronicleSearch.Metrics) -> Void = { _ in },
                        check: @escaping @MainActor () throws -> Void) async throws -> Answer {
         // A valid archive can contain only summaries, with no dialogue to cite.
@@ -16,12 +17,14 @@ enum ChronicleAgent {
             return Answer(facts: [])
         }
         let search = try ChronicleSearch(question: question, sessions: sessions, scope: scope,
-                                         nativeFiles: provider.kind == .chatgpt, history: history, progress: progress, check: check)
+                                         nativeFiles: provider.kind == .chatgpt, prepared: snapshot?.archive,
+                                         progress: progress, check: check)
         return try await withThrowingTaskGroup(of: Answer.self) { group in
             group.addTask {
                 try await search.verify()
                 if provider.kind == .chatgpt {
-                    return try await CodexChronicle.run(search: search, provider: provider)
+                    guard let snapshot else { throw Failure.invalidNote }
+                    return try await dialogue.run(search: search, provider: provider, snapshot: snapshot, effort: effort)
                 }
                 do {
                     return try await runSteps(search: search) { system, input in

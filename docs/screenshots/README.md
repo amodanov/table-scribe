@@ -37,6 +37,16 @@
 | Поле в фокусе | [Светлая](chronicler-input-focus-light.png) | [Тёмная](chronicler-input-focus-dark.png) |
 | Вопрос в две строки | [Светлая](chronicler-input-multiline-light.png) | [Тёмная](chronicler-input-multiline-dark.png) |
 
+## Действия Летописца и уровень рассуждений
+
+Снимки нативного представления с демонстрационной перепиской и тестовым профилем.
+
+| Состояние | Светлая тема | Тёмная тема |
+| --- | --- | --- |
+| Строка кампании с кнопками перечитывания и очистки | [Светлая](chronicler-controls-light.png) | [Тёмная](chronicler-controls-dark.png) |
+| Выбор уровня рассуждений над кнопкой | [Светлая](chronicler-reasoning-light.png) | [Тёмная](chronicler-reasoning-dark.png) |
+| Выбор уровня при многострочном вопросе | [Светлая](chronicler-reasoning-multiline-light.png) | [Тёмная](chronicler-reasoning-multiline-dark.png) |
+
 ## Просмотр источников
 
 Снимки интерфейса с демонстрационной перепиской. Нижняя панель не заменяет чат, а открывается поверх него.

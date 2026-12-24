@@ -60,6 +60,28 @@ precondition(vocabularySettings.recognitionVocabulary.isEmpty)
 vocabularySettings.fluidModel = .nemotron
 precondition(vocabularySettings.recognitionVocabulary == ["Баровия"])
 
+// A cleared SQLite catalog must stay empty, even with its legacy backup present.
+let legacyCharacters = root.appendingPathComponent("old-characters.json")
+let migratedID = UUID()
+let legacyCatalog = CharacterStore.Catalog(characters: [.init(id: migratedID, name: "Корнелия")])
+try JSONEncoder().encode(legacyCatalog).write(to: legacyCharacters)
+let migratedStore = CharacterStore(url: legacyCharacters)
+precondition(migratedStore.characters.first?.id == migratedID)
+try migratedStore.clearCharacters()
+precondition(CharacterStore(url: legacyCharacters).characters.isEmpty)
+let db = CatalogDatabase(url: root.appendingPathComponent("catalog.sqlite"))
+let prior = try db.vocabulary(legacy: ["Ном", "Арчибальд"])
+precondition(prior == ["Ном", "Арчибальд"])
+try db.saveVocabulary(["Корнелия"]) {}
+do { try db.saveVocabulary(["Сбой"]) { throw CampaignCatalog.EditingError.unavailable } }
+catch CampaignCatalog.EditingError.unavailable {}
+let words = try db.vocabulary(legacy: ["Старое"])
+precondition(words == ["Корнелия"])
+try db.saveCampaigns([Campaign(id: migratedID, name: "Компания", lastDiscordChannelID: "123")], selected: migratedID)
+let savedCampaigns = try db.campaigns()
+precondition(savedCampaigns?.0.first?.lastDiscordChannelID == "123" && savedCampaigns?.1 == migratedID)
+print("OK: миграция SQLite, откат словаря и сохранение выбора кампании")
+
 let path = root.appendingPathComponent("characters.json")
 let catalog = CharacterStore(url: path)
 for name in ["Мираз", "Арддракар", "Арчибальд", "Тристан"] {

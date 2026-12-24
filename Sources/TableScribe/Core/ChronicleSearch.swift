@@ -43,7 +43,7 @@ actor ChronicleSearch {
     private let check: @MainActor () throws -> Void
 
     init(question: String, sessions: [CampaignChronicle.Session], scope: CampaignChronicle.Scope,
-         nativeFiles: Bool = false, history: [HistoryEntry] = [],
+         nativeFiles: Bool = false, prepared: CodexArchive? = nil,
          progress: @escaping @MainActor (Metrics) -> Void = { _ in },
          check: @escaping @MainActor () throws -> Void) throws {
         self.progress = progress
@@ -51,7 +51,8 @@ actor ChronicleSearch {
         guard let latest = sessions.first else { throw Failure.invalidNote }
         let request: Object = ["question": question, "latestSession": latest.number, "sessions": sessions.count]
         if nativeFiles {
-            let data = try CodexArchive(sessions: sessions, scope: scope, history: history)
+            let data = try prepared ?? CodexArchive(sessions: sessions, scope: scope)
+            guard data.campaignID == scope.campaignID else { throw Failure.ambiguous }
             guard let latestID = data.latestID else { throw Failure.invalidNote }
             archive = data
             input = try Self.json(request.merging(["latestID": latestID]) { _, new in new })

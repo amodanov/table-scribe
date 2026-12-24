@@ -7,6 +7,8 @@ import Foundation
 final class ChronicleConnection: ObservableObject {
     typealias Status = AIProviderConnection.Status
     @Published private(set) var status: Status = .idle
+    @Published private(set) var reasoning: CodexChronicle.Reasoning?
+    @Published private(set) var effort: String?
     private(set) var provider: AIProvider?
     private(set) var revision = 0
 
@@ -15,10 +17,10 @@ final class ChronicleConnection: ObservableObject {
     private var catalog: AIProviderConnection?
     private var subscription: AnyCancellable?
     private var probe: Task<Void, Never>?
-    private let verifyCodex: (String) async throws -> Void
+    private let verifyCodex: (String) async throws -> CodexChronicle.Reasoning?
 
     init(session: AIProviderConnection, verify: @escaping (AIProvider) async throws -> Void = AIProviderProbe.verify,
-         verifyCodex: @escaping (String) async throws -> Void = CodexChronicle.probe) {
+         verifyCodex: @escaping (String) async throws -> CodexChronicle.Reasoning? = CodexChronicle.probe) {
         self.session = session
         self.independent = AIProviderConnection(verify: verify)
         self.verifyCodex = verifyCodex
@@ -33,6 +35,8 @@ final class ChronicleConnection: ObservableObject {
         subscription = nil
         probe?.cancel()
         revision += 1
+        reasoning = nil
+        effort = nil
         provider = profile
         catalog = nil
         if next !== independent || profile == nil { independent.check(nil) }
@@ -53,15 +57,26 @@ final class ChronicleConnection: ObservableObject {
         let current = revision
         probe = Task { [weak self, verifyCodex] in
             let result: Status
+            var options: CodexChronicle.Reasoning?
             do {
-                try await verifyCodex(profile.model)
+                options = try await verifyCodex(profile.model)
                 result = .available
             } catch {
                 result = .failed("Нет доступа к Codex. Проверьте установку ChatGPT.")
             }
             guard !Task.isCancelled, self?.revision == current else { return }
+            self?.reasoning = options
+            self?.effort = options?.selection(UserDefaults.standard.string(forKey: Self.effortKey(profile.model)))
             self?.status = result
         }
+    }
+
+    private static func effortKey(_ model: String) -> String { "chronicle.effort." + model }
+
+    func chooseEffort(_ value: String?) {
+        guard let provider, let reasoning else { return }
+        effort = reasoning.selection(value)
+        UserDefaults.standard.set(value == nil ? nil : effort, forKey: Self.effortKey(provider.model))
     }
 
     func retry() {

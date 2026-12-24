@@ -44,8 +44,16 @@ struct CampaignCatalog: Codable {
     static func load(defaults: UserDefaults = .standard) -> Self {
         let decoder = JSONDecoder()
         do {
+            if defaults === UserDefaults.standard, let (campaigns, selected) = try CatalogDatabase.shared.campaigns() {
+                var catalog = Self()
+                catalog.campaigns = campaigns
+                catalog.selectedID = selected
+                return catalog
+            }
             if let data = defaults.data(forKey: key) {
-                return try decoder.decode(Self.self, from: data)
+                let catalog = try decoder.decode(Self.self, from: data)
+                if defaults === UserDefaults.standard { try catalog.persist(defaults: defaults) }
+                return catalog
             }
             var catalog = Self()
             if let data = defaults.data(forKey: meetingsKey) {
@@ -120,11 +128,24 @@ struct CampaignCatalog: Codable {
 
     private func persist(defaults: UserDefaults) throws {
         guard !loadFailed else { throw EditingError.unavailable }
-        defaults.set(try JSONEncoder().encode(self), forKey: Self.key)
+        if defaults === UserDefaults.standard {
+            try CatalogDatabase.shared.saveCampaigns(campaigns, selected: selectedID)
+        } else {
+            defaults.set(try JSONEncoder().encode(self), forKey: Self.key)
+        }
     }
 
     func save(defaults: UserDefaults = .standard) throws {
-        try persist(defaults: defaults)
+        if defaults === UserDefaults.standard {
+            let previous = try CatalogDatabase.shared.campaigns()?.0 ?? []
+            try persist(defaults: defaults)
+            for item in campaigns where !previous.contains(where: { $0.id == item.id }) {
+                Task(priority: .utility) {
+                    do { try await ChronicleIndex.shared.createIfAbsent(item.id) }
+                    catch { Log.write("chronicle: не удалось создать индекс кампании") }
+                }
+            }
+        } else { try persist(defaults: defaults) }
         NotificationCenter.default.post(name: Self.didChange, object: nil)
     }
 }

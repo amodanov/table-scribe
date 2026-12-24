@@ -274,10 +274,12 @@ enum SettingsStore {
         }
         try? FileManager.default.setAttributes([.posixPermissions: 0o600],
                                                ofItemAtPath: url.path)
-        guard let settings = try? JSONDecoder().decode(Settings.self, from: data) else {
+        guard var settings = try? JSONDecoder().decode(Settings.self, from: data) else {
             return nil
         }
 
+        do { settings.speechVocabulary = try CatalogDatabase.shared.vocabulary(legacy: settings.speechVocabulary) }
+        catch { Log.write("catalog: не удалось прочитать словарь"); return nil }
         let raw = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         if raw?["providers"] == nil {
             // Старый settings.json: переносим ключ в аккаунт нового профиля.
@@ -297,8 +299,12 @@ enum SettingsStore {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         do {
-            let data = try encoder.encode(settings)
-            try data.write(to: url, options: .atomic)
+            var preferences = settings
+            preferences.speechVocabulary = []
+            let data = try encoder.encode(preferences)
+            try CatalogDatabase.shared.saveVocabulary(settings.speechVocabulary) {
+                try data.write(to: url, options: .atomic)
+            }
             try? FileManager.default.setAttributes([.posixPermissions: 0o600],
                                                    ofItemAtPath: url.path)
             return true

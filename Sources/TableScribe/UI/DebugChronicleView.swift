@@ -64,12 +64,12 @@ final class DebugChronicleView: NSStackView {
         Task {
             defer { rebuild.isEnabled = true }
             do {
-                let stats = try await Task.detached(priority: .utility) {
-                    let sessions = try CampaignChronicle.load(scope)
-                    let archive = try CodexArchive(sessions: sessions, scope: scope, history: history)
-                    return try await ChronicleIndex.shared.prepare(archive, rebuild: true)
+                let update = try await Task.detached(priority: .utility) {
+                    try await ChronicleIndex.shared.load(scope, history: history, rebuild: true)
                 }.value
-                showIndex(stats)
+                guard let index = update.index else { throw SQLiteFile.Error.sqlite }
+                showIndex(index.stats)
+                NotificationCenter.default.post(name: ChronicleIndex.didRebuild, object: update)
             } catch { indexDetail.stringValue = "Не удалось перестроить индекс" }
         }
     }

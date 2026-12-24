@@ -97,19 +97,30 @@ final class HistoryStore {
 
     private func archive(_ entry: HistoryEntry, to folder: URL, includePlayer: Bool) {
         guard pendingArchiveJobs.insert(entry.id).inserted else { return }
+        let history = entries
         archiveQueue.async { [self] in
             let content = MarkdownArchive.Content(options: .init(includePlayer: includePlayer))
             let report = MarkdownArchive.export([entry], to: folder, contents: [entry.id: content])
-            completeArchive(entry.id, report: report)
+            Task.detached(priority: .utility) { [self] in
+                var update: ChronicleIndex.Update?
+                defer { completeArchive(entry.id, report: report, update: update) }
+                guard report.errorMessage == nil, let id = entry.campaignID else { return }
+                let catalog = CampaignCatalog.load()
+                guard let campaign = catalog.campaigns.first(where: { $0.id == id }) else { return }
+                do {
+                    let scope = try CampaignChronicle.Scope(campaign: campaign, catalog: catalog, archive: folder.path)
+                    update = try await ChronicleIndex.shared.load(scope, history: history)
+                } catch { Log.write("chronicle: не удалось обновить индекс после записи") }
+            }
         }
     }
 
-    private func completeArchive(_ id: UUID, report: MarkdownArchive.Report) {
+    private func completeArchive(_ id: UUID, report: MarkdownArchive.Report, update: ChronicleIndex.Update?) {
         DispatchQueue.main.async { [self] in
             pendingArchiveJobs.remove(id)
             archiveReport = report
             if let error = report.errorMessage { Log.write("history: ошибка архива: \(error)") }
-            NotificationCenter.default.post(name: Self.archiveDidFinish, object: self)
+            NotificationCenter.default.post(name: Self.archiveDidFinish, object: self, userInfo: update.map { ["update": $0] })
             if pendingArchiveJobs.isEmpty {
                 let done = archiveCompletion
                 archiveCompletion = nil

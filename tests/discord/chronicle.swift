@@ -164,7 +164,7 @@ func testChronicle(in root: URL) async throws {
     precondition(conversation.messages[0].answer == result && !conversation.scrollOnCompletion)
 
     if ProcessInfo.processInfo.environment["TABLESCRIBE_CODEX_MOCK"] == "1" {
-        try await CodexChronicle.probe(model: "gpt-5.4")
+        _ = try await CodexChronicle.probe(model: "gpt-5.4")
         let local = try ChronicleSearch(question: "Меч?", sessions: many, scope: scope, nativeFiles: true, check: {})
         let answer = try await CodexChronicle.execute(url: CodexChronicle.executable(), model: "gpt-5.4", token: "dummy",
                                                        search: local, endpoint: "http://127.0.0.1:60177/v1")
@@ -233,6 +233,10 @@ private func testChronicleProfiles() async throws {
     let search = ChronicleConnection(session: session, verify: { _ in separate += 1 }, verifyCodex: { _ in
         probes += 1
         if probes == 1 { throw CampaignChronicle.Failure.agent }
+        return CodexChronicle.Reasoning(model: chat.model, result: ["data": [[
+            "model": chat.model, "defaultReasoningEffort": "low",
+            "supportedReasoningEfforts": [["reasoningEffort": "low"], ["reasoningEffort": "high"]]
+        ] as ChronicleSearch.Object]])
     })
     let task = session.check(chat)
     search.configure(chat)
@@ -242,6 +246,15 @@ private func testChronicleProfiles() async throws {
     search.retry()
     for _ in 0..<100 where search.status == .checking { await Task.yield() }
     precondition(search.status == .available && checks == 2 && probes == 2)
+    precondition(search.effort == "low")
+    search.chooseEffort("high")
+    search.configure(nil)
+    precondition(search.effort == nil && search.reasoning == nil)
+    search.configure(chat)
+    for _ in 0..<100 where search.status == .checking { await Task.yield() }
+    precondition(search.effort == "high")
+    search.chooseEffort(nil)
+    precondition(search.effort == "low")
     search.configure(other)
     for _ in 0..<100 where search.status == .checking { await Task.yield() }
     let revision = search.revision
@@ -507,6 +520,9 @@ private func testChronicleIndex(_ scope: CampaignChronicle.Scope, sessions: [Cam
     let dir = root.appendingPathComponent("fts")
     let index = ChronicleIndex(directory: dir)
     let file = dir.appendingPathComponent(scope.campaignID.uuidString + ".sqlite")
+    try await index.createIfAbsent(scope.campaignID)
+    let initialCount = try queryIndex(file.path, "SELECT count(*) FROM dialogue")
+    precondition(initialCount == "0")
     let sample = sessions[0]
     func archive(_ fragments: [String], history: [HistoryEntry] = []) throws -> CodexArchive {
         let session = CampaignChronicle.Session(id: sample.id, number: sample.number, date: sample.date, summary: "OnlySummary",
@@ -531,7 +547,11 @@ private func testChronicleIndex(_ scope: CampaignChronicle.Scope, sessions: [Cam
     let found = try queryIndex(file.path, "SELECT position FROM dialogue_fts WHERE dialogue_fts MATCH 'mephit* OR OnlySummary'")
     precondition(found == "3")
     let old = try Data(contentsOf: file)
-    stats = try await index.prepare(clean)
+    let reopened = ChronicleIndex(directory: dir)
+    try await reopened.createIfAbsent(scope.campaignID)
+    let restored = try Data(contentsOf: file)
+    precondition(restored == old)
+    stats = try await reopened.prepare(clean)
     let current = try Data(contentsOf: file)
     precondition(stats.changed == 0 && old == current)
     let copy = dir.appendingPathComponent("workspace")
@@ -618,6 +638,26 @@ func simulateChronicleCodex() throws {
     precondition(summary.contains("мельницы"))
     let entries = try FileManager.default.contentsOfDirectory(atPath: ".")
     precondition(entries == [path])
+    if mode == "conversation" {
+        var request = turn
+        for step in 0...1 {
+            let params = request["params"] as! Object
+            precondition(params["threadId"] as? String == "test")
+            precondition(params["effort"] as? String == (step == 0 ? "low" : "high"))
+            let payload = try ChronicleSearch.object((params["input"] as! [Object])[0]["text"] as! String)
+            precondition(payload["question"] as? String == (step == 0 ? "Где Вельмар?" : "А что он передал?"))
+            precondition(payload["history"] == nil)
+            try send(["method": "item/completed", "params": ["threadId": "test", "item": [
+                "type": "commandExecution", "status": "completed", "exitCode": 0, "aggregatedOutput": contents
+            ] as Object] as Object])
+            try send(["method": "thread/tokenUsage/updated", "params": ["tokenUsage": ["total": ["totalTokens": 200000 + 90000 * step]]]])
+            try complete(#"{"status":"found","facts":[{"text":"У ворот.","sources":[{"session":"s1","startLine":1,"endLine":1,"quote":"северных ворот"}]}]}"#)
+            guard step == 0, let line = readLine() else { return }
+            request = try ChronicleSearch.object(line)
+            precondition(request["method"] as? String == "turn/start")
+        }
+        return
+    }
     if mode == "provider" {
         try send(["method": "error", "params": ["willRetry": false]])
         return
@@ -656,6 +696,25 @@ private func testChronicleRepair(scope: CampaignChronicle.Scope, sessions: [Camp
     for fields in invalid {
         precondition(archive.evidence([ref, ref.merging(fields) { _, new in new }]) == nil)
     }
+    let options = CodexChronicle.Reasoning(model: "model", result: ["data": [[
+        "model": "model", "defaultReasoningEffort": "high",
+        "supportedReasoningEfforts": [["reasoningEffort": "low"], ["reasoningEffort": "high"]]
+    ] as ChronicleSearch.Object]])
+    precondition(options?.selection("unknown") == "high" && options?.selection("low") == "low")
+    let chat = CodexChronicle.Dialogue()
+    let snapshot = try await ChronicleIndex.shared.snapshot(archive)
+    for step in [0, 1, 0] {
+        let q = step == 0 ? "Где Вельмар?" : "А что он передал?"
+        let request = try ChronicleSearch(question: q, sessions: sessions, scope: scope,
+                                          nativeFiles: true, prepared: snapshot.archive, check: {})
+        _ = try await chat.ask(url: URL(fileURLWithPath: CommandLine.arguments[0]), model: "conversation", token: "dummy",
+                               search: request, snapshot: snapshot, effort: step == 0 ? "low" : "high")
+        let tokens = await request.metrics.tokens
+        precondition(tokens == (step == 0 ? 200000 : 90000))
+        if step == 1 { await chat.reset() }
+    }
+    await chat.reset()
+    print("OK: один поток Codex, два уровня рассуждений, токены за вопрос и ручной сброс")
     let limited = try ChronicleSearch(question: "Где Вельмар?", sessions: sessions, scope: scope, nativeFiles: true, check: {})
     try await limited.recordUsage(CodexChronicle.maxTokens)
     do {

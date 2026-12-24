@@ -203,13 +203,13 @@ private final class PartyLauncherState: ObservableObject {
         return selected
     }
 
-    func refreshChronicle(force: Bool = false) {
-        chronicle.refresh(campaign: chronicleCampaign, catalog: saved, force: force)
+    func refreshChronicle(force: Bool = false, update: ChronicleIndex.Update? = nil) {
+        chronicle.refresh(campaign: chronicleCampaign, catalog: saved, force: force, update: update)
     }
 
     func showChronicle(_ tab: ChroniclerState.Tab) {
         let opening = chronicle.tab == nil
-        refreshChronicle(force: opening)
+        refreshChronicle()
         chronicle.tab = tab
         guard opening, let window, let screen = window.screen ?? NSScreen.main else { return }
         let area = screen.visibleFrame
@@ -262,7 +262,7 @@ private final class PartyLauncherState: ObservableObject {
     }
 
     func refreshRecognition() {
-        refreshChronicle(force: true)
+        refreshChronicle()
         let settings = SettingsStore.load()
         language = settings.language.isEmpty ? "auto" : settings.language
         technology = settings.recognitionTechnology
@@ -390,20 +390,29 @@ private struct PartyLauncherView: View {
         .onAppear { state.refreshChronicle() }
         .onChange(of: discord.showsSession) { _, visible in
             state.applySessionAppearance(visible)
-            state.refreshChronicle(force: true)
+            state.refreshChronicle()
+        }
+        .onChange(of: chronicleConnection.provider) { previous, current in
+            if previous != nil && previous != current { chronicle.clearChat() }
         }
         .onChange(of: chronicleConnection.status) { _, status in
             if status != .available { chronicle.cancelQuestion() }
         }
-        .onReceive(NotificationCenter.default.publisher(for: HistoryStore.archiveDidFinish)) { _ in
-            state.refreshChronicle(force: true)
+        .onReceive(NotificationCenter.default.publisher(for: HistoryStore.archiveDidFinish)) { event in
+            state.refreshChronicle(force: true, update: event.userInfo?["update"] as? ChronicleIndex.Update)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: ChronicleIndex.didRebuild)) { event in
+            if let update = event.object as? ChronicleIndex.Update, update.scope == chronicle.scope {
+                state.refreshChronicle(force: true, update: update)
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: SessionAnalysisCoordinator.didPublish)) { _ in
             state.refreshChronicle(force: true)
         }
         .onExitCommand {
             if openMenu == nil, chronicle.tab != nil {
-                if !chronicle.dismissSource() { state.closeChronicle() }
+                if chronicle.showReasoning { chronicle.showReasoning = false }
+                else if !chronicle.dismissSource() { state.closeChronicle() }
             }
         }
     }

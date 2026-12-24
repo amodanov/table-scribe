@@ -19,13 +19,13 @@ final class ChroniclerState: ObservableObject {
     @Published private(set) var analysisProviderConfigured = false
     @Published private(set) var analysisSnapshots: [UUID: SessionAnalysis.Status] = [:]
     @Published private(set) var phase: ArchivePhase = .loading
+    @Published var showReasoning = false
     @Published var draft = ""
     @Published var search = ""
     @Published var collapsed = false
     @Published var tab: Tab? {
         didSet {
-            if tab != .chronicler { dismissSource() }
-            else if oldValue != tab, !refreshingArchive { prepareIndex() }
+            if tab != .chronicler { showReasoning = false; dismissSource() }
         }
     }
     @Published private(set) var sourceBrowser = ChronicleSourceBrowser()
@@ -36,12 +36,17 @@ final class ChroniclerState: ObservableObject {
     @Published var fileError: String?
     @Published private(set) var revision = UUID()
     private var archiveTask: Task<Void, Never>?
-    private var indexTask: Task<Void, Never>?
+    private var dialogue = CodexChronicle.Dialogue()
+    private var snapshot: ChronicleIndex.Snapshot?
+    @Published private(set) var indexMessage: String?
+    @Published private(set) var rebuilding = false
     private var questionTask: Task<Void, Never>?
 
+    var indexReady: Bool { snapshot != nil }
     var latest: CampaignChronicle.Session? { sessions.first }
 
-    func refresh(campaign: Campaign?, catalog: CampaignCatalog, force: Bool = false) {
+    func refresh(campaign: Campaign?, catalog: CampaignCatalog, force: Bool = false,
+                 rebuild: Bool = false, update: ChronicleIndex.Update? = nil) {
         let settings = SettingsStore.loadSaved()
         analysisOptions = settings?.markdownOptions ?? .init()
         analysisProviderConfigured = settings?.archiveProvider?.isConfiguredForArchive == true
@@ -62,16 +67,25 @@ final class ChroniclerState: ObservableObject {
         scope = next
         archiveTask?.cancel()
         refreshingArchive = true
+        rebuilding = rebuild
+        indexMessage = nil
         if changed || phase != .loaded { phase = .loading }
         let settled = SessionAnalysisCoordinator.shared.settled(in: next)
+        let history = HistoryStore.shared.entries
         let read = Task.detached(priority: .utility) {
-            let sessions = try CampaignChronicle.load(next)
+            let result: ChronicleIndex.Update
+            if let update, update.scope == next, !rebuild {
+                result = update
+            } else {
+                result = try await ChronicleIndex.shared.load(next, history: history, rebuild: rebuild)
+            }
+            let sessions = result.sessions
             var snapshots: [UUID: SessionAnalysis.Status] = [:]
             for session in sessions {
                 try Task.checkCancellation()
                 snapshots[session.id] = SessionAnalysis.inspect(session, scope: next)
             }
-            return (sessions, snapshots)
+            return (sessions, snapshots, result.index)
         }
         archiveTask = Task { [weak self] in
             do {
@@ -79,13 +93,21 @@ final class ChroniclerState: ObservableObject {
                 guard let self, !Task.isCancelled, self.scope == next else { return }
                 self.sessions = found.0
                 self.analysisSnapshots = found.1
+                self.snapshot = found.2
+                self.rebuilding = false
+                if found.2 == nil {
+                    self.indexMessage = "База реплик недоступна. Перечитайте кампанию."
+                } else if rebuild, let stats = found.2?.stats {
+                    self.indexMessage = "Реплик в базе: \(stats.rows)" + (stats.skipped == 0 ? "" : " · пропущено \(stats.skipped)")
+                }
                 SessionAnalysisCoordinator.shared.clearSettled(settled)
                 self.refreshingArchive = false
                 self.phase = .loaded
-                if self.tab == .chronicler || self.indexTask != nil { self.prepareIndex() }
             } catch {
                 guard let self, !Task.isCancelled, self.scope == next else { return }
                 self.cancelQuestion()
+                self.rebuilding = false
+                self.snapshot = nil
                 self.refreshingArchive = false
                 self.sessions = []
                 self.phase = .unavailable(error.localizedDescription)
@@ -93,39 +115,35 @@ final class ChroniclerState: ObservableObject {
         }
     }
 
-    private func prepareIndex() {
-        indexTask?.cancel()
-        guard let scope, phase == .loaded, SettingsStore.loadSaved()?.chronicleProvider?.kind == .chatgpt else { return }
-        let history = HistoryStore.shared.entries
-        indexTask = Task.detached(priority: .utility) { [sessions] in
-            do {
-                let start = ProcessInfo.processInfo.systemUptime
-                let archive = try CodexArchive(sessions: sessions, scope: scope, history: history)
-                let stats = try await ChronicleIndex.shared.prepare(archive)
-                let duration = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
-                Log.write("chronicle index: rows=\(stats.rows) skipped=\(stats.skipped) changed=\(stats.changed) ms=\(duration)")
-            } catch is CancellationError {
-            } catch {
-                // A question checks its own snapshot again before launching the model.
-                Log.write("chronicle index: preparation failed")
-            }
-        }
+    func rebuildIndex() {
+        guard !asking, !refreshingArchive, let scope, scopeStillCurrent(scope) else { return }
+        refresh(campaign: Campaign(id: scope.campaignID, name: scope.name), catalog: CampaignCatalog.load(),
+                force: true, rebuild: true)
+    }
+
+    func clearChat() {
+        cancelQuestion()
+        let previous = dialogue
+        dialogue = CodexChronicle.Dialogue()
+        Task { await previous.reset() }
+        showReasoning = false
+        conversation = ChronicleConversation()
+        draft = ""
+        sourceBrowser = ChronicleSourceBrowser()
+        revision = UUID()
     }
 
     private func reset() {
-        indexTask?.cancel()
-        indexTask = nil
         archiveTask?.cancel()
-        cancelQuestion()
-        conversation = ChronicleConversation()
-        draft = ""
+        clearChat()
+        snapshot = nil
+        indexMessage = nil
+        rebuilding = false
         search = ""
-        sourceBrowser = ChronicleSourceBrowser()
         collapsed = false
         sessions = []
         analysisSnapshots = [:]
         fileError = nil
-        revision = UUID()
     }
 
     func toggleSources(_ exchangeID: UUID) { sourceBrowser.toggle(exchangeID) }
@@ -154,21 +172,22 @@ final class ChroniclerState: ObservableObject {
     }
 
     func send(connection: ChronicleConnection, retry: UUID? = nil) {
-        guard !asking, sourceBrowser.selection == nil, let scope, phase == .loaded, !sessions.isEmpty,
+        guard !asking, !refreshingArchive, sourceBrowser.selection == nil, let scope, phase == .loaded, !sessions.isEmpty,
               let provider = connection.provider, provider.isConfiguredForArchive,
-              connection.status == .available,
+              connection.status == .available, provider.kind != .chatgpt || indexReady,
               SettingsStore.loadSaved()?.chronicleProvider == provider,
               let attempt = conversation.begin(draft: draft, retry: retry) else { return }
+        showReasoning = false
+        if indexReady { indexMessage = nil }
         let revision = connection.revision
         if retry == nil { draft = "" }
         let id = attempt.id
         ChronicleDiagnostics.shared.begin(id, kind: provider.kind)
-        questionTask = Task { [weak self] in
+        let effort = connection.effort
+        let loaded = sessions
+        questionTask = Task { [weak self, dialogue, snapshot] in
             do {
-                let read = Task.detached(priority: .utility) { try CampaignChronicle.load(scope) }
-                let loaded = try await withTaskCancellationHandler(operation: { try await read.value }, onCancel: { read.cancel() })
                 guard let self, !Task.isCancelled, self.conversation.active?.id == id else { return }
-                self.sessions = loaded
                 ChronicleDiagnostics.shared.update(id, sessions: loaded.count)
                 let check: @MainActor () throws -> Void = {
                     try Task.checkCancellation()
@@ -180,7 +199,7 @@ final class ChroniclerState: ObservableObject {
                 try check()
                 let answer = try await ChronicleAgent.answer(question: attempt.exchange.question, scope: scope,
                                                               sessions: loaded, provider: provider,
-                                                              history: provider.kind == .chatgpt ? HistoryStore.shared.entries : [],
+                                                              snapshot: snapshot, dialogue: dialogue, effort: effort,
                                                               progress: { ChronicleDiagnostics.shared.update(id, metrics: $0) },
                                                               check: check)
                 try check()
@@ -244,6 +263,9 @@ struct ChroniclerPanel: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var inputFocused: Bool
     @FocusState private var sourceFocus: ChronicleSourceBrowser.Link?
+    @State private var confirmReset = false
+    @State private var confirmRebuild = false
+    @State private var rebuildScope: CampaignChronicle.Scope?
     @State private var restoreSourceFocus = false
     private var inspecting: Bool { model.sourceBrowser.selection != nil }
 
@@ -252,9 +274,12 @@ struct ChroniclerPanel: View {
     private var paper: Color { colorScheme == .dark ? Color(hex: 0x20201c) : .white }
     private var tabTrack: Color { colorScheme == .dark ? Color(hex: 0x3e3e35) : Color(hex: 0xe9ebe7) }
     private var selectedTab: Color { colorScheme == .dark ? Color(hex: 0x545448) : .white }
+    private var destructiveAccent: Color { colorScheme == .dark ? Color(hex: 0xf0a09b) : Color(hex: 0xb83f3c) }
+    private var canRebuild: Bool { model.scope != nil && !model.refreshingArchive && !model.asking }
     private var canAsk: Bool {
-        guard model.phase == .loaded, !model.sessions.isEmpty, let profile = connection.provider,
-              profile.isConfiguredForArchive, connection.status == .available else { return false }
+        guard !model.refreshingArchive, model.phase == .loaded, !model.sessions.isEmpty, let profile = connection.provider,
+              profile.isConfiguredForArchive, connection.status == .available,
+              profile.kind != .chatgpt || model.indexReady else { return false }
         return true
     }
 
@@ -292,14 +317,48 @@ struct ChroniclerPanel: View {
                 .accessibilityLabel("Закрыть панель")
             }
             .padding(.horizontal, 15).padding(.top, 15).padding(.bottom, 12)
-            Label(campaignName ?? "Кампания не выбрана", systemImage: "folder")
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .help(campaignName ?? "Кампания не выбрана")
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 17)
-                .padding(.bottom, 13)
+            HStack(spacing: 8) {
+                Label(campaignName ?? "Кампания не выбрана", systemImage: "folder")
+                    .font(.system(size: 12))
+                    .lineLimit(1)
+                    .help(campaignName ?? "Кампания не выбрана")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if model.tab == .chronicler {
+                    if model.rebuilding {
+                        ProgressView().controlSize(.small)
+                            .frame(width: 26, height: 26)
+                            .accessibilityLabel("Перечитываем кампанию")
+                    } else {
+                        Button(action: requestRebuild) {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                                .font(.system(size: 13, weight: .medium))
+                                .frame(width: 26, height: 26)
+                        }
+                        .buttonStyle(ChroniclerControlStyle(tint: accent))
+                        .disabled(!canRebuild)
+                        .accessibilityLabel("Перечитать кампанию")
+                        .help("Перечитать Markdown и перестроить базу реплик этой кампании")
+                    }
+                    Button { confirmReset = true } label: {
+                        Image(systemName: "trash")
+                            .font(.system(size: 13, weight: .medium))
+                            .frame(width: 26, height: 26)
+                    }
+                    .buttonStyle(ChroniclerControlStyle(tint: destructiveAccent))
+                    .disabled(model.messages.isEmpty && model.draft.isEmpty)
+                    .accessibilityLabel("Очистить чат")
+                    .help("Очистить чат и начать новый диалог")
+                    .alert("Очистить чат?", isPresented: $confirmReset) {
+                        Button("Отмена", role: .cancel) {}
+                        Button("Очистить", role: .destructive) { model.clearChat() }
+                    } message: { Text("Переписка и контекст текущего диалога будут сброшены. Записи кампании сохранятся.") }
+                }
+            }
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 15).padding(.bottom, 8)
+            if let message = model.indexMessage, model.tab == .chronicler {
+                Text(message).font(.caption).foregroundStyle(.secondary).padding(.bottom, 6)
+            }
             // Both views stay mounted while switching tabs so scroll positions,
             // search and the question draft remain unchanged.
             ZStack {
@@ -318,6 +377,29 @@ struct ChroniclerPanel: View {
         .allowsHitTesting(!inspecting)
         .accessibilityHidden(inspecting)
         .background(surface)
+        .overlayPreferenceValue(ChroniclerReasoningAnchor.self) { anchor in
+            if model.showReasoning, let anchor, let options = connection.reasoning, let profile = connection.provider {
+                GeometryReader { geometry in
+                    let trigger = geometry[anchor]
+                    let width = min(270, max(0, geometry.size.width - 24))
+                    let leading = max(12, min(trigger.midX - width / 2, geometry.size.width - width - 12))
+                    ZStack(alignment: .bottomLeading) {
+                        Button { model.showReasoning = false } label: {
+                            Rectangle().fill(Color.black.opacity(0.001)).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Закрыть выбор уровня рассуждений")
+                        ChronicleReasoningPicker(connection: connection, options: options, model: profile.model, accent: accent)
+                            .frame(width: width)
+                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                            .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(Color.primary.opacity(0.12)).allowsHitTesting(false) }
+                            .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
+                            .padding(.leading, leading)
+                            .padding(.bottom, geometry.size.height - trigger.minY + 6)
+                    }
+                }
+            }
+        }
         .overlay {
             if let selection = model.sourceBrowser.selection {
                 GeometryReader { geometry in
@@ -337,6 +419,15 @@ struct ChroniclerPanel: View {
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.20), value: inspecting)
         .overlay(alignment: .leading) { Rectangle().fill(Color.primary.opacity(0.10)).frame(width: 1) }
+        .alert("Перечитать кампанию?", isPresented: $confirmRebuild) {
+            Button("Отмена", role: .cancel) { rebuildScope = nil }
+            Button("Перечитать") {
+                if rebuildScope == model.scope { model.rebuildIndex() }
+                rebuildScope = nil
+            }
+        } message: {
+            Text("TableScribe перечитает Markdown-файлы этой кампании и перестроит базу реплик. Переписка и исходные файлы сохранятся.")
+        }
         .alert("Не удалось открыть файл", isPresented: Binding(get: { model.fileError != nil }, set: { if !$0 { model.fileError = nil } })) {
             Button("Закрыть", role: .cancel) { model.fileError = nil }
         } message: { Text(model.fileError ?? "") }
@@ -352,6 +443,13 @@ struct ChroniclerPanel: View {
                 if model.tab == .chronicler { sourceFocus = model.sourceBrowser.returnedLink }
             }
         }
+    }
+
+    private func requestRebuild() {
+        guard canRebuild, let scope = model.scope else { return }
+        model.showReasoning = false
+        rebuildScope = scope
+        confirmRebuild = true
     }
 
     private var history: some View {
@@ -515,6 +613,11 @@ struct ChroniclerPanel: View {
                         empty("Нет доступа к AI", detail: "Проверьте подключение или выберите другой AI-профиль.", icon: "exclamationmark.triangle") {
                             Button("Проверить снова") { connection.retry() }
                             Button("Настройки AI", action: openAISettings).buttonStyle(.link)
+                        }
+                    } else if connection.provider?.kind == .chatgpt && !model.indexReady {
+                        empty("Поиск недоступен", icon: "externaldrive.badge.exclamationmark") {
+                            Button("Перечитать кампанию", action: requestRebuild).disabled(!canRebuild)
+                                .help("Перечитать Markdown и перестроить базу реплик этой кампании")
                         }
                     } else if model.sessions.isEmpty {
                         empty("Хроника пока пуста", detail: "Здесь можно будет задать вопрос после сохранения первой сессии.", icon: "book")
@@ -700,6 +803,18 @@ struct ChroniclerPanel: View {
             .background(active ? accent : accent.opacity(0.15), in: RoundedRectangle(cornerRadius: 4))
     }
 
+    private func sendButton(enabled: Bool) -> some View {
+        Button { model.send(connection: connection) } label: {
+            Image(systemName: "arrow.up")
+                .font(.system(size: 15, weight: .semibold))
+                .frame(width: 28, height: 28)
+        }
+        .buttonStyle(ChroniclerSendStyle(accent: accent))
+        .disabled(!enabled)
+        .help("Отправить")
+        .accessibilityLabel("Отправить")
+    }
+
     private var composer: some View {
         let editable = canAsk && !model.asking
         let canSend = editable && model.draft.count <= 4000 &&
@@ -708,33 +823,52 @@ struct ChroniclerPanel: View {
         let outline = RoundedRectangle(cornerRadius: 16)
         let placeholder = "Спросить по хронике…"
 
-        return HStack(alignment: .bottom, spacing: 8) {
-            TextField(placeholder, text: $model.draft, prompt: Text(placeholder).foregroundColor(.secondary), axis: .vertical)
-                .font(.system(size: 14.5))
-                .textFieldStyle(.plain)
-                .lineLimit(1...4)
-                .tint(accent)
-                .focused($inputFocused)
-                .onKeyPress(keys: [.return]) { press in
-                    if press.modifiers.contains(.shift) {
-                        NSApp.sendAction(#selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)), to: nil, from: nil)
+        let options = connection.reasoning
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .bottom, spacing: 8) {
+                TextField(placeholder, text: $model.draft, prompt: Text(placeholder).foregroundColor(.secondary), axis: .vertical)
+                    .font(.system(size: 14.5))
+                    .textFieldStyle(.plain)
+                    .lineLimit(1...4)
+                    .tint(accent)
+                    .focused($inputFocused)
+                    .onKeyPress(keys: [.return]) { press in
+                        if press.modifiers.contains(.shift) {
+                            NSApp.sendAction(#selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)), to: nil, from: nil)
+                            return .handled
+                        }
+                        if canSend { model.send(connection: connection) }
                         return .handled
                     }
-                    if canSend { model.send(connection: connection) }
-                    return .handled
-                }
-                .padding(.vertical, 5)
-                .frame(minHeight: 28)
-                .disabled(!editable)
-            Button { model.send(connection: connection) } label: {
-                Image(systemName: "arrow.up")
-                    .font(.system(size: 15, weight: .semibold))
-                    .frame(width: 28, height: 28)
+                    .padding(.vertical, 5)
+                    .frame(minHeight: 28)
+                    .disabled(!editable)
+                if options == nil { sendButton(enabled: canSend) }
             }
-            .buttonStyle(ChroniclerSendStyle(accent: accent))
-            .disabled(!canSend)
-            .help("Отправить")
-            .accessibilityLabel("Отправить")
+            if let options, let level = connection.effort, let profile = connection.provider {
+                HStack(spacing: 8) {
+                    Spacer(minLength: 0)
+                    Button { inputFocused = false; model.showReasoning.toggle() } label: {
+                        HStack(spacing: 5) {
+                            Text(ChronicleReasoningPicker.modelTitle(profile.model))
+                            Text(CodexChronicle.Reasoning.title(level)).foregroundStyle(.secondary)
+                            Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+                        }
+                        .font(.system(size: 12, weight: .medium))
+                        .lineLimit(1)
+                        .padding(.horizontal, 6)
+                        .frame(height: 27)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(ChroniclerControlStyle(tint: accent, selected: model.showReasoning))
+                    .anchorPreference(key: ChroniclerReasoningAnchor.self, value: .bounds) { $0 }
+                    .help("Выбрать уровень рассуждений")
+                    .accessibilityLabel("Уровень рассуждений")
+                    .accessibilityValue(CodexChronicle.Reasoning.title(level))
+                    .disabled(model.asking || options.levels.count < 2)
+                    sendButton(enabled: canSend)
+                }
+            }
         }
         .padding(.leading, 12)
         .padding([.vertical, .trailing], 8)
@@ -778,6 +912,34 @@ struct ChroniclerPanel: View {
     }
 }
 
+private struct ChroniclerReasoningAnchor: PreferenceKey {
+    static var defaultValue: Anchor<CGRect>? { nil }
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+        value = nextValue() ?? value
+    }
+}
+
+private struct ChroniclerControlStyle: ButtonStyle {
+    let tint: Color
+    var selected = false
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovered = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        let highlighted = enabled && (selected || hovered || configuration.isPressed)
+        configuration.label
+            .foregroundStyle(highlighted ? tint : Color.secondary)
+            .background(tint.opacity(highlighted ? (configuration.isPressed ? 0.22 : 0.12) : 0),
+                        in: RoundedRectangle(cornerRadius: 6))
+            .contentShape(Rectangle())
+            .opacity(enabled ? 1 : 0.45)
+            .onHover { hovered = $0 }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: highlighted)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: configuration.isPressed)
+    }
+}
+
 private struct ChroniclerSendStyle: ButtonStyle {
     let accent: Color
     @Environment(\.isEnabled) private var enabled
@@ -807,4 +969,46 @@ func chronicleReadable(_ text: String) -> String {
         if line.hasPrefix("- ") { return "• " + String(line.dropFirst(2)).replacingOccurrences(of: "**", with: "") }
         return line.replacingOccurrences(of: "**", with: "")
     }.joined(separator: "\n")
+}
+
+private struct ChronicleReasoningPicker: View {
+    @ObservedObject var connection: ChronicleConnection
+    let options: CodexChronicle.Reasoning
+    let model: String
+    let accent: Color
+
+    static func modelTitle(_ model: String) -> String {
+        guard model.hasPrefix("gpt-") else { return model }
+        return model.dropFirst(4).split(separator: "-").map { $0.capitalized }.joined(separator: " ")
+    }
+
+    var body: some View {
+        let selection = options.selection(connection.effort)
+        let current = options.levels.firstIndex(of: selection) ?? 0
+        VStack(spacing: 12) {
+            HStack {
+                Image(systemName: "bolt").foregroundStyle(.secondary).frame(width: 24)
+                Spacer()
+                VStack(spacing: 2) {
+                    Text(CodexChronicle.Reasoning.title(selection)).font(.headline).foregroundStyle(accent)
+                    Text(Self.modelTitle(model)).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button { connection.chooseEffort(nil) } label: {
+                    Image(systemName: "arrow.counterclockwise").frame(width: 24, height: 24)
+                }
+                .buttonStyle(ChroniclerControlStyle(tint: accent))
+                .help("Вернуть уровень по умолчанию")
+                .accessibilityLabel("Сбросить уровень рассуждений")
+            }
+            Slider(value: Binding(get: { Double(current) }, set: { value in
+                let i = Int(value.rounded())
+                if options.levels.indices.contains(i) { connection.chooseEffort(options.levels[i]) }
+            }), in: 0...Double(max(1, options.levels.count - 1)), step: 1)
+            .controlSize(.large)
+            .accessibilityLabel("Уровень рассуждений")
+            .accessibilityValue(CodexChronicle.Reasoning.title(selection))
+        }
+        .padding(14)
+    }
 }

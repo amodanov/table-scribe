@@ -18,7 +18,7 @@ final class CharacterStore {
     static let shared = CharacterStore(url: Paths.characters)
     static let didChange = Notification.Name("TableScribeCharactersDidChange")
 
-    private struct Catalog: Codable {
+    struct Catalog: Codable {
         var characters: [GameCharacter] = []
         var groups: [PlayerCharacterGroup] = []
         var discordCharacters: [String: [String: UUID]]?
@@ -37,18 +37,16 @@ final class CharacterStore {
         }
     }
 
-    private let url: URL
+    private let database: CatalogDatabase
     private var catalog = Catalog()
     private(set) var loadError: Error?
     var characters: [GameCharacter] { catalog.characters }
     var groups: [PlayerCharacterGroup] { catalog.groups }
 
     init(url: URL) {
-        self.url = url
+        database = url == Paths.characters ? .shared : CatalogDatabase(url: url.appendingPathExtension("sqlite"))
         do {
-            catalog = try JSONDecoder().decode(Catalog.self, from: Data(contentsOf: url))
-        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-            // Новый каталог.
+            catalog = try database.characters(legacy: url)
         } catch {
             loadError = error
         }
@@ -144,7 +142,7 @@ final class CharacterStore {
         if let loadError { throw loadError }
         var next = catalog
         try update(&next)
-        try JSONEncoder().encode(next).write(to: url, options: .atomic)
+        try database.saveCharacters(next)
         catalog = next
         NotificationCenter.default.post(name: Self.didChange, object: self)
     }
